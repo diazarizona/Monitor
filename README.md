@@ -3,6 +3,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%207--11-0078D6)](#requirements)
 [![PowerShell](https://img.shields.io/badge/PowerShell-3.0%2B-5391FE)](#requirements)
 [![Version](https://img.shields.io/badge/version-5.x-brightgreen)](#changelog)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 A lightweight Windows monitor for processes, network connections, and bandwidth, written in PowerShell and Windows Forms. No installation needed. Run it directly, or build it into a portable `.exe`.
 
@@ -264,12 +265,14 @@ This can happen because the file was built from PowerShell. Add the app folder t
 | `monitor.ico` | App icon |
 | `docs/screenshots/` | Screenshots used in this README |
 | `.gitignore` | Files that are not uploaded |
+| `LICENSE` | MIT License |
+| `CONTRIBUTING.md` | Guide for contributors |
 
 ---
 
 ## Contributing
 
-Open an issue to report a bug or suggest a feature. For code changes, open a pull request with a short description of what changed and why.
+Open an issue to report a bug or suggest a feature. For code changes, open a pull request with a short description of what changed and why. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ---
 
@@ -284,7 +287,7 @@ Open an issue to report a bug or suggest a feature. For code changes, open a pul
 
 ## License
 
-Not decided yet. Add a `LICENSE` file to choose one.
+MIT License. See [LICENSE](LICENSE).
 
 ---
 
@@ -557,12 +560,14 @@ Ini bisa terjadi karena file dibuat dari PowerShell. Tambahkan folder aplikasi k
 | `monitor.ico` | Ikon aplikasi |
 | `docs/screenshots/` | Screenshot yang dipakai di README ini |
 | `.gitignore` | Daftar file yang tidak ikut diunggah |
+| `LICENSE` | Lisensi MIT |
+| `CONTRIBUTING.md` | Panduan untuk kontributor |
 
 ---
 
 ## Kontribusi
 
-Buka *issue* untuk melaporkan bug atau mengusulkan fitur. Untuk perubahan kode, buat *pull request* dengan deskripsi singkat tentang apa yang berubah dan alasannya.
+Buka *issue* untuk melaporkan bug atau mengusulkan fitur. Untuk perubahan kode, buat *pull request* dengan deskripsi singkat tentang apa yang berubah dan alasannya. Lihat [CONTRIBUTING.md](CONTRIBUTING.md) untuk detailnya.
 
 ---
 
@@ -577,7 +582,7 @@ Buka *issue* untuk melaporkan bug atau mengusulkan fitur. Untuk perubahan kode, 
 
 ## Lisensi
 
-Belum ditentukan. Tambahkan file `LICENSE` jika ingin menetapkan lisensi.
+MIT License. Lihat [LICENSE](LICENSE).
 
 ---
 
