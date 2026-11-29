@@ -578,3 +578,28 @@
 18:25:20.492  Update-Stats+Tab 31 ms
 18:25:20.493  Collect marks: start 0 | titles 0 | wmi-proc 353 | netstat-proc 588 | netstat-end 685 | port-ctx 717 | port-rows 717 | stats-start 5280 | stats-end 5290 | conn-map 5296 | ipmap-start 5297 | nic 5311 | ads 5325 | arp+autos 5372
 18:25:20.504  Collect-Data total 5521 ms
+18:25:28.315  Update-Stats+Tab 32 ms
+18:25:28.316  Collect marks: start 0 | titles 0 | wmi-proc 354 | netstat-proc 596 | netstat-end 696 | port-ctx 740 | port-rows 740 | stats-start 6880 | stats-end 6890 | conn-map 6891 | ipmap-start 6891 | nic 6900 | ads 6914 | arp+autos 6964
+18:25:28.326  Collect-Data total 7357 ms
+18:25:29.982  Collect marks: start 0 | titles 0 | wmi-proc 360 | netstat-proc 581 | netstat-end 679 | port-ctx 708 | port-rows 708 | stats-start 784 | stats-end 796 | conn-map 799 | ipmap-start 799 | nic 807 | ads 819 | arp+autos 866
+18:25:29.983  Collect-Data total 1040 ms
+18:25:32.206  Update-Stats+Tab 31 ms
+18:25:32.207  Collect marks: start 0 | titles 0 | wmi-proc 342 | netstat-proc 560 | netstat-end 672 | port-ctx 712 | port-rows 712 | stats-start 741 | stats-end 753 | conn-map 755 | ipmap-start 755 | nic 762 | ads 775 | arp+autos 822
+18:25:32.219  Collect-Data total 1233 ms
+18:25:34.563  Update-Stats+Tab 33 ms
+18:25:34.563  Collect marks: start 0 | titles 101 | wmi-proc 458 | netstat-proc 680 | netstat-end 771 | port-ctx 800 | port-rows 800 | stats-start 830 | stats-end 840 | conn-map 842 | ipmap-start 842 | nic 851 | ads 864 | arp+autos 914
+18:25:34.574  Collect-Data total 1550 ms
+18:25:40.131  Update-Stats+Tab 31 ms
+18:25:40.131  Collect marks: start 0 | titles 0 | wmi-proc 375 | netstat-proc 602 | netstat-end 685 | port-ctx 715 | port-rows 715 | stats-start 744 | stats-end 754 | conn-map 755 | ipmap-start 755 | nic 763 | ads 776 | arp+autos 825
+18:25:40.142  Collect-Data total 5162 ms
+18:26:00.969  Update-Stats+Tab 34 ms
+18:26:00.970  Collect marks: start 0 | titles 0 | wmi-proc 365 | netstat-proc 629 | netstat-end 714 | port-ctx 742 | port-rows 742 | stats-start 769 | stats-end 781 | conn-map 782 | ipmap-start 782 | nic 791 | ads 802 | arp+autos 850
+18:26:00.981  Collect-Data total 1031 ms
+18:26:02.217  Collect marks: start 0 | titles 0 | wmi-proc 357 | netstat-proc 578 | netstat-end 665 | port-ctx 695 | port-rows 695 | stats-start 727 | stats-end 737 | conn-map 739 | ipmap-start 739 | nic 749 | ads 761 | arp+autos 809
+18:26:02.218  Collect-Data total 1150 ms
+18:26:54.102  Update-Stats+Tab 35 ms
+18:26:54.103  Collect marks: start 0 | titles 0 | wmi-proc 421 | netstat-proc 684 | netstat-end 765 | port-ctx 795 | port-rows 795 | stats-start 824 | stats-end 836 | conn-map 837 | ipmap-start 837 | nic 849 | ads 862 | arp+autos 913
+18:26:54.115  Collect-Data total 1057 ms
+18:26:57.174  Update-Stats+Tab 36 ms
+18:26:57.175  Collect marks: start 0 | titles 112 | wmi-proc 475 | netstat-proc 715 | netstat-end 801 | port-ctx 834 | port-rows 1159 | stats-start 1191 | stats-end 1202 | conn-map 1203 | ipmap-start 1204 | nic 1212 | ads 1225 | arp+autos 1277
+18:26:57.186  Collect-Data total 2184 ms
