@@ -167,7 +167,7 @@ function New-AutoItem($src, $name, $cmd) {
 function Get-Autoruns {
     $global:AutoTick = [int]$global:AutoTick + 1
     if ($null -ne $global:AutoCache -and (($global:AutoTick % 20) -ne 1)) { return $global:AutoCache }
-    $items = New-Object System.Collections.Generic.List[object]
+    $items = New-Object System.Collections.ArrayList
     $regs = @(
         @('Registry HKLM Run', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'),
         @('Registry HKCU Run', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'),
@@ -178,7 +178,7 @@ function Get-Autoruns {
             $props = Get-ItemProperty -Path $rg[1] -ErrorAction Stop
             foreach ($pr in $props.PSObject.Properties) {
                 if ($pr.Name -like 'PS*') { continue }
-                $items.Add((New-AutoItem $rg[0] $pr.Name ([string]$pr.Value)))
+                [void]$items.Add((New-AutoItem $rg[0] $pr.Name ([string]$pr.Value)))
             }
         } catch { }
     }
@@ -186,7 +186,7 @@ function Get-Autoruns {
     foreach ($sd in $startDirs) {
         try {
             foreach ($f in @(Get-ChildItem -LiteralPath $sd -File -ErrorAction Stop)) {
-                $items.Add((New-AutoItem 'Folder Startup' $f.Name $f.FullName))
+                [void]$items.Add((New-AutoItem 'Folder Startup' $f.Name $f.FullName))
             }
         } catch { }
     }
@@ -194,7 +194,7 @@ function Get-Autoruns {
         $tasks = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.State -ne 'Disabled' })
         foreach ($t in $tasks) {
             foreach ($a in @($t.Actions)) {
-                if ($a.Execute) { $items.Add((New-AutoItem 'Scheduled task' $t.TaskName ([string]($a.Execute + ' ' + $a.Arguments)))) }
+                if ($a.Execute) { [void]$items.Add((New-AutoItem 'Scheduled task' $t.TaskName ([string]($a.Execute + ' ' + $a.Arguments)))) }
             }
         }
     } catch { }
@@ -210,7 +210,7 @@ function Get-Autoruns {
         Write-Error ('Autorun: ' + $_.Exception.Message + ' | nama: ' + [string]$curIt.Name + ' | tipe exe: ' + $tp + ' | perintah: ' + [string]$curIt.Command)
     }
     $global:AutoPaths = $paths
-    $global:AutoCache = @($items)
+    $global:AutoCache = @($items.ToArray())
     return $global:AutoCache
 }
 
@@ -389,20 +389,33 @@ function Get-Publisher([string]$path) {
 }
 
 function Collect-Data {
-    $global:SigBudget = 8
+    $global:CMarks = New-Object System.Collections.ArrayList
+    $global:AutoErr = $null
+    $global:CSw = [System.Diagnostics.Stopwatch]::StartNew()
+    function Mark([string]$n) { [void]$global:CMarks.Add($n + ' ' + $global:CSw.ElapsedMilliseconds) }
+    $global:SigBudget = 2
 
     $titles = @{}
-    foreach ($g in (Get-Process)) { $titles[[int]$g.Id] = [string]$g.MainWindowTitle }
+    Mark 'start'
+    if ($null -eq $global:TitleCycle) { $global:TitleCycle = 0; $global:TitleCache = @{} }
+    if (($global:TitleCycle % 5) -eq 0) {
+        $global:TitleCache = @{}
+        foreach ($g in (Get-Process)) { $global:TitleCache[[int]$g.Id] = [string]$g.MainWindowTitle }
+    }
+    $global:TitleCycle++
+    foreach ($tk in @($global:TitleCache.Keys)) { $titles[$tk] = $global:TitleCache[$tk] }
 
+    Mark 'titles'
     $perf = @{}
-    foreach ($pf in (Get-WmiObject Win32_PerfFormattedData_PerfProc_Process)) {
+    foreach ($pf in (Get-CimInstance Win32_PerfFormattedData_PerfProc_Process)) {
         $pn = [int]$pf.IDProcess
         if ($pn -gt 0) { $perf[$pn] = $pf }
     }
 
+    Mark 'wmi-proc'
     $byPid = @{}
     $list  = @()
-    foreach ($w in (Get-WmiObject Win32_Process)) {
+    foreach ($w in (Get-CimInstance Win32_Process)) {
         $id  = [int]$w.ProcessId
         $pf  = $perf[$id]
         $cpu = 0.0
@@ -432,6 +445,8 @@ function Collect-Data {
             ParentName = ''
             Conns      = @()
             Listen     = 0
+            LanTcp     = 0
+            LanUdp     = 0
             TotIn      = 0.0
             TotOut     = 0.0
             Score      = 0
@@ -447,7 +462,9 @@ function Collect-Data {
 
     $rows   = @()
     $listen = @{}
+    $udpLan = @{}
     $listRows = @()
+    Mark 'netstat-proc'
     foreach ($ln in (netstat -ano)) {
         if ($ln -match '^\s*(TCP|UDP)\s+(\S+)\s+(\S+)\s+(?:(\S+)\s+)?(\d+)\s*$') {
             $proto = $matches[1]; $loc = $matches[2]; $rem = $matches[3]
@@ -461,6 +478,7 @@ function Collect-Data {
             if ($proto -eq 'UDP') {
                 $la1 = Split-Addr $loc
                 if ($la1[1] -gt 0) { $listRows += New-Object PSObject -Property @{ Proto = 'UDP'; LAddr = $la1[0]; LPort = $la1[1]; Pid = $cpid } }
+                if ($la1[1] -gt 0 -and (Get-IpKind $la1[0]) -eq 'privat') { $udpLan[$cpid] = 1 + [int]$udpLan[$cpid] }
             }
             if (-not $state) { $state = '-' }
             $ra = Split-Addr $rem
@@ -477,9 +495,11 @@ function Collect-Data {
             if ($byPid.ContainsKey($cpid)) { $byPid[$cpid].Conns = @($byPid[$cpid].Conns) + $cr }
         }
     }
-    foreach ($o in $list) { $o.Listen = [int]$listen[$o.Pid] }
+    Mark 'netstat-end'
+    foreach ($o in $list) { $o.Listen = [int]$listen[$o.Pid]; $o.LanTcp = @($o.Conns | Where-Object { $_.Kind -eq 'privat' }).Count; $o.LanUdp = [int]$udpLan[$o.Pid] }
 
     # Port terbuka: jangkauan, tingkat risiko, dan pemilik port (termasuk antrean HTTP.sys)
+    Mark 'port-ctx'
     if ($null -eq $global:PortCycle) {
         $global:PortCycle = 0; $global:HttpPorts = @{}; $global:HttpQueuePids = @()
         $global:SvcByPid = @{}; $global:PubCache = @{}
@@ -487,6 +507,7 @@ function Collect-Data {
     if (($global:PortCycle % 20) -eq 0) { Get-HttpInfo; Get-SvcMap }
     $global:PortCycle++
 
+    Mark 'port-rows'
     $portRows = @()
     $seenPort = @{}
     foreach ($lr in $listRows) {
@@ -535,13 +556,24 @@ function Collect-Data {
         }
     }
 
+    Mark 'stats-start'
     # Byte masuk/keluar per koneksi TCP untuk arah download/upload (butuh Administrator)
     if ($global:EstType) {
         $tried = 0; $okCount = 0; $seen = @{}
-        foreach ($cr in $rows) {
-            if ($cr.Proto -ne 'TCP' -or $cr.State -ne 'ESTABLISHED') { continue }
+        $estList = @($rows | Where-Object { $_.Proto -eq 'TCP' -and $_.State -eq 'ESTABLISHED' })
+        foreach ($cr in $estList) { $seen[($cr.LAddr + ':' + $cr.LPort + '>' + $cr.RAddr + ':' + $cr.RPort)] = 1 }
+        # Maksimal 20 koneksi per siklus, bergilir; riwayat semua koneksi tetap dipertahankan lewat $seen
+        if ($null -eq $global:EstRate) { $global:EstRate = @{} }
+        foreach ($cr in $estList) {
+            $ck = $cr.LAddr + ':' + $cr.LPort + '>' + $cr.RAddr + ':' + $cr.RPort
+            if ($global:EstRate.ContainsKey($ck)) { $cr.Dl = [double]$global:EstRate[$ck].Dl; $cr.Ul = [double]$global:EstRate[$ck].Ul }
+        }
+        $estCap = 20; $estN = $estList.Count; $estStart = 0
+        if ($estN -gt $estCap) { $global:EstRR = ([int]$global:EstRR + $estCap) % $estN; $estStart = [int]$global:EstRR }
+        $estRun = [math]::Min($estCap, $estN)
+        for ($ei = 0; $ei -lt $estRun; $ei++) {
+            $cr = $estList[($estStart + $ei) % $estN]
             $key = $cr.LAddr + ':' + $cr.LPort + '>' + $cr.RAddr + ':' + $cr.RPort
-            $seen[$key] = 1
             $lpN = Get-NetPort $cr.LPort
             $rpN = Get-NetPort $cr.RPort
             $first = -not $global:EstOn.ContainsKey($key)
@@ -567,6 +599,7 @@ function Collect-Data {
                 }
             }
             $global:EstPrev[$key] = @{ In = $v[0]; Out = $v[1]; T = $now; Pid = [int]$cr.Pid }
+            $global:EstRate[$key] = @{ Dl = [double]$cr.Dl; Ul = [double]$cr.Ul }
         }
         foreach ($k in @($global:EstPrev.Keys)) {
             if (-not $seen.ContainsKey($k)) {
@@ -575,12 +608,13 @@ function Collect-Data {
                 $dpid = [int]$gp.Pid
                 $global:PidIn[$dpid]  = [double]$global:PidIn[$dpid] + [double]$gp.In
                 $global:PidOut[$dpid] = [double]$global:PidOut[$dpid] + [double]$gp.Out
-                [void]$global:EstPrev.Remove($k); [void]$global:EstOn.Remove($k)
+                [void]$global:EstPrev.Remove($k); [void]$global:EstOn.Remove($k); [void]$global:EstRate.Remove($k)
             }
         }
         if ($tried -gt 0) { $global:EstOk = ($okCount -gt 0) }
     }
 
+    Mark 'stats-end'
     # Total byte per proses = total koneksi tertutup + total koneksi aktif (TCP)
     $actIn = @{}; $actOut = @{}
     foreach ($pv in @($global:EstPrev.Values)) {
@@ -598,21 +632,26 @@ function Collect-Data {
     foreach ($cr in $rows) {
         $k = [string]$cr.RAddr
         if (-not $ipMap.ContainsKey($k)) {
-            $ipMap[$k] = @{ IP = $k; Kind = $cr.Kind; N = 0; Ports = @(); Procs = @(); States = @() }
+            $ipMap[$k] = @{ IP = $k; Kind = $cr.Kind; N = 0; Ports = @(); Procs = @(); States = @(); Dl = 0.0; Ul = 0.0 }
         }
         $e = $ipMap[$k]
         $e.N = [int]$e.N + 1
+        $e.Dl = [double]$e.Dl + [double]$cr.Dl
+        $e.Ul = [double]$e.Ul + [double]$cr.Ul
         if (-not ($e.Ports -contains $cr.RPort)) { $e.Ports += $cr.RPort }
         $pn2 = '?'
         if ($byPid.ContainsKey($cr.Pid)) { $pn2 = $byPid[$cr.Pid].Name }
         if (-not ($e.Procs -contains $pn2)) { $e.Procs += $pn2 }
         if (-not ($e.States -contains $cr.State)) { $e.States += $cr.State }
     }
+    Mark 'conn-map'
+    Mark 'ipmap-start'
     $ipList = @()
     foreach ($e in $ipMap.Values) {
         $ipList += New-Object PSObject -Property @{
             IP = $e.IP; Kind = $e.Kind; N = $e.N
             Ports = (@($e.Ports) -join ','); Procs = (@($e.Procs) -join ', '); States = (@($e.States) -join ',')
+            Dl = [double]$e.Dl; Ul = [double]$e.Ul
         }
     }
     $ipList = @($ipList | Sort-Object -Property N -Descending)
@@ -620,7 +659,8 @@ function Collect-Data {
     # Total adapter dihitung dari selisih counter mentah (kumulatif) per detik.
     # Nilai 'Persec' terformat sering 0 jika dibaca dengan interval pendek, jadi tidak dipakai lagi.
     $rawIn = 0.0; $rawOut = 0.0
-    foreach ($nic in (Get-WmiObject Win32_PerfRawData_Tcpip_NetworkInterface)) {
+    Mark 'nic'
+    foreach ($nic in (Get-CimInstance Win32_PerfRawData_Tcpip_NetworkInterface)) {
         $nm = [string]$nic.Name
         if ($nm -match 'Loopback|isatap|Teredo|6to4|Pseudo') { continue }
         $rawIn  += [double]$nic.BytesReceivedPersec
@@ -641,8 +681,9 @@ function Collect-Data {
     foreach ($cr in $rows) { $connDl += [double]$cr.Dl; $connUl += [double]$cr.Ul }
     $down = [math]::Max($down, $connDl); $up = [math]::Max($up, $connUl)
 
+    Mark 'ads'
     $ads = @()
-    foreach ($a in (Get-WmiObject Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=true')) {
+    foreach ($a in (Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=true')) {
         $ads += New-Object PSObject -Property @{
             Nama    = [string]$a.Description
             IP      = (@($a.IPAddress) -join ', ')
@@ -653,7 +694,31 @@ function Collect-Data {
         }
     }
 
-    $autos = @(Get-Autoruns)
+    # Perangkat di jaringan lokal dari tabel ARP (termasuk yang sedang diam); gateway/modem diberi tanda
+    try {
+        $gwAll = (@($ads | ForEach-Object { [string]$_.Gateway }) -join ',')
+        foreach ($ln in @(& arp -a 2>$null)) {
+            if ($ln -match '^\s*(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5})\s+(\w+)') {
+                $aip = $matches[1]; $amac = $matches[2].ToUpper(); $akind = $matches[3]
+                if ($aip -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)') { continue }
+                if ($amac -eq 'FF-FF-FF-FF-FF-FF' -or $amac -like '01-00-5E*') { continue }
+                $isGw = ($gwAll -match [regex]::Escape($aip))
+                $ads += New-Object PSObject -Property @{
+                    Nama    = $(if ($isGw) { 'Gateway / modem' } else { 'Perangkat LAN (ARP)' })
+                    IP      = $aip
+                    Gateway = $(if ($isGw) { 'ya' } else { '' })
+                    DNS     = ''
+                    MAC     = $amac
+                    DHCP    = $akind
+                }
+            }
+        }
+    } catch { }
+    Mark 'arp+autos'
+    try { $autos = @(Get-Autoruns) } catch {
+        $global:AutoErr = ('Autoruns: ' + $_.Exception.GetType().FullName + ' | ' + $_.Exception.Message + ' | baris ' + $_.InvocationInfo.ScriptLineNumber + ' | ' + ([string]$_.InvocationInfo.Line).Trim())
+        $autos = @()
+    }
     Update-Beacons $rows
     foreach ($o in $list) { Set-ProcRisk $o }
 
@@ -737,6 +802,8 @@ function Get-Col($a, $r, $g, $b) { return [System.Drawing.Color]::FromArgb([int]
 
 # Brush dan pen di-cache agar tidak dibuat ulang setiap frame
 function Get-Brush($a, $r, $g, $b) {
+    # Warna dibulatkan ke kelipatan 8 supaya cache brush/pen tidak membengkak tiap frame
+    $a = [math]::Max(0, [math]::Min(255, [int]([math]::Round([double]$a / 8.0) * 8))); $r = [math]::Max(0, [math]::Min(255, [int]([math]::Round([double]$r / 8.0) * 8))); $g = [math]::Max(0, [math]::Min(255, [int]([math]::Round([double]$g / 8.0) * 8))); $b = [math]::Max(0, [math]::Min(255, [int]([math]::Round([double]$b / 8.0) * 8)))
     $k = [string]$a + ',' + [string]$r + ',' + [string]$g + ',' + [string]$b
     if (-not $script:BrCache.ContainsKey($k)) {
         $script:BrCache[$k] = New-Object System.Drawing.SolidBrush (Get-Col $a $r $g $b)
@@ -745,6 +812,8 @@ function Get-Brush($a, $r, $g, $b) {
 }
 
 function Get-Pen($a, $r, $g, $b, $w) {
+    # Warna dibulatkan ke kelipatan 8 supaya cache brush/pen tidak membengkak tiap frame
+    $a = [math]::Max(0, [math]::Min(255, [int]([math]::Round([double]$a / 8.0) * 8))); $r = [math]::Max(0, [math]::Min(255, [int]([math]::Round([double]$r / 8.0) * 8))); $g = [math]::Max(0, [math]::Min(255, [int]([math]::Round([double]$g / 8.0) * 8))); $b = [math]::Max(0, [math]::Min(255, [int]([math]::Round([double]$b / 8.0) * 8)))
     $k = [string]$a + ',' + [string]$r + ',' + [string]$g + ',' + [string]$b + ',' + [string]$w
     if (-not $script:PenCache.ContainsKey($k)) {
         $script:PenCache[$k] = New-Object System.Drawing.Pen -ArgumentList @((Get-Col $a $r $g $b), [single]$w)
@@ -802,9 +871,10 @@ function Format-Rate($b) {
 }
 
 # ---------- Bahasa (Indonesia / English) ----------
-$script:Lang = 'id'
+$script:DetailShownSel = $null
+$script:Lang = 'en'
 $script:LangFile = Join-Path $AppDir 'lang.txt'
-try { if (Test-Path $script:LangFile) { if ((Get-Content -Path $script:LangFile -Raw).Trim() -eq 'en') { $script:Lang = 'en' } } } catch {}
+try { if (Test-Path $script:LangFile) { if ((Get-Content -Path $script:LangFile -Raw).Trim() -eq 'id') { $script:Lang = 'id' } } } catch {}
 $script:Orig = @{}
 $script:I18n = @(
     @('BORNEO MONITOR PROSES', 'BORNEO MONITOR PROCESS'),
@@ -958,10 +1028,16 @@ $script:I18n = @(
 $script:I18nSorted = @($script:I18n | Sort-Object -Property @{Expression={ ([string]$_[0]).Length }; Descending=$true})
 
 # Menerjemahkan teks tampilan dari Indonesia ke Inggris; teks lain dibiarkan
+# Hasil terjemahan disimpan di cache: label digambar tiap frame, jadi tanpa cache tabel dicari berulang
 function Tr([string]$s) {
     if ($script:Lang -ne 'en' -or [string]::IsNullOrEmpty($s)) { return $s }
-    foreach ($p in $script:I18nSorted) { if ($s.Contains([string]$p[0])) { $s = $s.Replace([string]$p[0], [string]$p[1]) } }
-    return $s
+    if ($null -eq $script:TrCache) { $script:TrCache = @{} }
+    if ($script:TrCache.ContainsKey($s)) { return $script:TrCache[$s] }
+    $r = $s
+    foreach ($p in $script:I18nSorted) { if ($r.Contains([string]$p[0])) { $r = $r.Replace([string]$p[0], [string]$p[1]) } }
+    if ($script:TrCache.Count -gt 3000) { $script:TrCache = @{} }
+    $script:TrCache[$s] = $r
+    return $r
 }
 
 # Mengganti teks semua kontrol (kecuali kotak isian) dengan versi bahasa aktif
@@ -993,7 +1069,15 @@ function Set-Lang($isEn) {
     $script:TabVer = @{}
     $script:DataVer++
     $script:LayerDirty = $true
-    if ($script:Loaded) { Update-Stats }
+    if ($script:Loaded) { Update-Stats; Update-Detail }
+}
+
+# ---------- Pengukur waktu (hanya mencatat tahap yang lebih dari 50 ms) ----------
+function Write-Timing($msg) {
+    try {
+        $tp = Join-Path $AppDir 'monitor-timing.log'
+        Add-Content -Path $tp -Value ((Get-Date).ToString('HH:mm:ss.fff') + '  ' + [string]$msg) -Encoding UTF8
+    } catch {}
 }
 
 # ---------- Background collector ----------
@@ -1003,7 +1087,7 @@ function Start-Collect {
     $p = [System.Management.Automation.PowerShell]::Create()
     $p.Runspace = $script:Rs
     [void]$p.AddScript('$global:CollectResult = Collect-Data')
-    $script:Job = @{ PS = $p; Async = $p.BeginInvoke() }
+    $script:Job = @{ PS = $p; Async = $p.BeginInvoke(); T0 = (Get-Date) }
 }
 
 function Write-ErrLog($key) {
@@ -1041,11 +1125,16 @@ function Poll-Collect {
         if ($null -eq $payload) {
             $errs += 'Hasil pengumpulan data kosong.'
         } else {
+            $swA = [System.Diagnostics.Stopwatch]::StartNew()
             Apply-Data $payload
+            if ($swA.ElapsedMilliseconds -gt 50) { Write-Timing ('Apply-Data ' + $swA.ElapsedMilliseconds + ' ms') }
         }
     } catch {
         $errs += ('Baris ' + $_.InvocationInfo.ScriptLineNumber + ': ' + $_.Exception.Message)
     }
+    try { $cm = $script:Rs.SessionStateProxy.GetVariable('CMarks'); if ($cm) { Write-Timing ('Collect marks: ' + (@($cm) -join ' | ')) } } catch {}
+    try { $ae = $script:Rs.SessionStateProxy.GetVariable('AutoErr'); if ($ae) { Write-Timing ([string]$ae) } } catch {}
+    if ($job.T0) { Write-Timing ('Collect-Data total ' + [int]((Get-Date) - $job.T0).TotalMilliseconds + ' ms') }
     $job.PS.Dispose()
     if ($warn.Count -gt 0) { Write-ErrLog ($warn -join ' | ') }
     if ($errs.Count -gt 0) { Show-Error $errs }
@@ -1075,13 +1164,29 @@ function Apply-Data($x) {
     [void]$script:Hist.Add($x['Rates'])
     if ($script:Hist.Count -gt 120) { $script:Hist.RemoveAt(0) }
 
+    $swS = [System.Diagnostics.Stopwatch]::StartNew()
+    $swR = [System.Diagnostics.Stopwatch]::StartNew()
     Update-Rdns @($script:IpRows | ForEach-Object { $_.IP })
+    if ($swR.ElapsedMilliseconds -gt 30) { Write-Timing ('Update-Rdns ' + $swR.ElapsedMilliseconds + ' ms') }
+    $swR = [System.Diagnostics.Stopwatch]::StartNew()
+    Update-MyPub
+    if ($swR.ElapsedMilliseconds -gt 30) { Write-Timing ('Update-MyPub ' + $swR.ElapsedMilliseconds + ' ms') }
+    if ($swS.ElapsedMilliseconds -gt 30) { Write-Timing ('rdns+mypub ' + $swS.ElapsedMilliseconds + ' ms') }
+    $swS = [System.Diagnostics.Stopwatch]::StartNew()
     Update-Nodes
+    if ($swS.ElapsedMilliseconds -gt 30) { Write-Timing ('Update-Nodes ' + $swS.ElapsedMilliseconds + ' ms') }
     $script:LayerDirty = $true
     $script:DataVer++
     $script:Loaded = $true
-    Update-Stats
-    Update-Tab
+    # Label statistik dan tabel diperbarui maksimal tiap 2 detik agar UI tidak tersendat
+    if ($null -eq $script:UiT) { $script:UiT = [datetime]::MinValue }
+    if (((Get-Date) - $script:UiT).TotalSeconds -ge 2) {
+        $script:UiT = Get-Date
+        $swS = [System.Diagnostics.Stopwatch]::StartNew()
+        Update-Stats
+        Update-Tab
+        if ($swS.ElapsedMilliseconds -gt 30) { Write-Timing ('Update-Stats+Tab ' + $swS.ElapsedMilliseconds + ' ms') }
+    }
 }
 
 function Update-Rdns($ips) {
@@ -1105,6 +1210,122 @@ function Update-Rdns($ips) {
     }
 }
 
+# Lookup negara dan ISP lewat ip-api.com (online saja). Asinkron, satu permintaan baru tiap 1.5 detik.
+$script:GeoCache    = @{}
+$script:GeoPend     = @{}
+$script:GeoErrT     = @{}
+$script:GeoLastStart = [datetime]::MinValue
+$script:GeoOnline   = $null
+
+function Test-PrivIp($ip) {
+    return ([string]$ip -match '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|169\.254\.|fe80|fc|fd)')
+}
+
+$script:GeoHttp = $null
+function Get-GeoHttp {
+    if ($null -eq $script:GeoHttp) {
+        Add-Type -AssemblyName System.Net.Http
+        $script:GeoHttp = New-Object System.Net.Http.HttpClient
+        $script:GeoHttp.Timeout = [TimeSpan]::FromSeconds(6)
+    }
+    return $script:GeoHttp
+}
+
+# Permintaan HTTP asinkron (tidak menahan thread UI). Hasil diperiksa tiap detik.
+function Update-Geo($ips) {
+    $now = Get-Date
+    foreach ($ip in @($script:GeoPend.Keys)) {
+        $p = $script:GeoPend[$ip]
+        $done = $p.Task.IsCompleted
+        $expired = (($now - $p.T0).TotalSeconds -gt 8)
+        if (-not $done -and -not $expired) { continue }
+        [void]$script:GeoPend.Remove($ip)
+        if (-not $done -or $p.Task.IsFaulted -or $p.Task.IsCanceled) {
+            $script:GeoErrT[$ip] = $now; $script:GeoOnline = $false
+            continue
+        }
+        try {
+            $j = ([string]$p.Task.Result | ConvertFrom-Json)
+            if ([string]$j.status -eq 'success') { $script:GeoCache[$ip] = ([string]$j.country + ' | ' + [string]$j.isp) }
+            else { $script:GeoCache[$ip] = '-' }
+            $script:GeoOnline = $true
+        } catch {
+            $script:GeoErrT[$ip] = $now; $script:GeoOnline = $false
+        }
+    }
+    if (($now - $script:GeoLastStart).TotalSeconds -lt 1.5) { return }
+    foreach ($ip in $ips) {
+        if ($script:GeoCache.ContainsKey($ip) -or $script:GeoPend.ContainsKey($ip)) { continue }
+        if (Test-PrivIp $ip) { $script:GeoCache[$ip] = 'LAN (privat)'; continue }
+        if ($script:GeoErrT.ContainsKey($ip) -and (($now - $script:GeoErrT[$ip]).TotalSeconds -lt 30)) { continue }
+        try {
+            $task = (Get-GeoHttp).GetStringAsync('http://ip-api.com/json/' + [string]$ip + '?fields=status,country,isp')
+            $script:GeoPend[$ip] = @{ Task = $task; T0 = $now }
+            $script:GeoLastStart = $now
+        } catch {
+            $script:GeoErrT[$ip] = $now; $script:GeoOnline = $false
+        }
+        break
+    }
+}
+
+# IP publik PC ini (IP keluar, ISP, negara) lewat ip-api.com. Diperbarui tiap 5 menit, coba lagi tiap 30 detik bila gagal.
+$script:MyPub       = $null
+$script:MyPubPend   = $null
+$script:MyPubT      = [datetime]::MinValue
+$script:MyPubOnline = $null
+
+# Alamat IPv6 global dari adaptor PC (ip-api.com hanya bisa dipanggil lewat IPv4)
+function Get-LocalV6 {
+    try {
+        foreach ($ni in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($ni.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+            if ($ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+            foreach ($ua in $ni.GetIPProperties().UnicastAddresses) {
+                if ($ua.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6) { continue }
+                $a = [string]$ua.Address.ToString()
+                if ($a -match '^[23][0-9a-f]{3}:') { return $a }
+            }
+        }
+    } catch {}
+    return ''
+}
+
+function Update-MyPub {
+    $now = Get-Date
+    if ($script:MyPubPend) {
+        $p = $script:MyPubPend
+        $done = $p.Task.IsCompleted
+        $expired = (($now - $p.T0).TotalSeconds -gt 8)
+        if (-not $done -and -not $expired) { return }
+        $script:MyPubPend = $null
+        $script:MyPubT = $now
+        if (-not $done -or $p.Task.IsFaulted -or $p.Task.IsCanceled) { $script:MyPubOnline = $false; return }
+        try {
+            $j = ([string]$p.Task.Result | ConvertFrom-Json)
+            if ([string]$j.status -eq 'success') {
+                $script:MyPub = @{ IP = [string]$j.query; Country = [string]$j.country; Region = [string]$j.regionName; City = [string]$j.city; Zip = [string]$j.zip; Lat = [string]$j.lat; Lon = [string]$j.lon; Tz = [string]$j.timezone; Isp = [string]$j.isp; Org = [string]$j.org; As = [string]$j.as; V6 = (Get-LocalV6) }
+                $script:MyPubOnline = $true
+            } else { $script:MyPubOnline = $false }
+        } catch { $script:MyPubOnline = $false }
+        return
+    }
+    $wait = 300
+    if ($script:MyPubOnline -eq $false) { $wait = 30 }
+    if (($now - $script:MyPubT).TotalSeconds -lt $wait) { return }
+    try {
+        $task = (Get-GeoHttp).GetStringAsync('http://ip-api.com/json/?fields=status,query,country,regionName,city,zip,lat,lon,timezone,isp,org,as')
+        $script:MyPubPend = @{ Task = $task; T0 = $now }
+    } catch { $script:MyPubOnline = $false; $script:MyPubT = $now }
+}
+
+function Get-GeoText($ip) {
+    if (Test-PrivIp $ip) { return 'LAN (privat)' }
+    if ($script:GeoCache.ContainsKey($ip)) { return [string]$script:GeoCache[$ip] }
+    if ($script:GeoOnline -eq $false) { return 'Butuh internet' }
+    return 'Menunggu...'
+}
+
 # Dihitung sekali per refresh data (bukan per frame)
 function Update-Nodes {
     $all = @($script:Procs)
@@ -1113,7 +1334,7 @@ function Update-Nodes {
     } elseif ($script:Filter -eq 'Mencurigakan') {
         $sel = @($all | Where-Object { $_.Score -ge 2 })
     } else {
-        $sel = @($all | Where-Object { $_.Conns.Count -gt 0 -or $_.Score -ge 2 -or $_.WbSession })
+        $sel = @($all | Where-Object { $_.Conns.Count -gt 0 -or $_.Score -ge 2 -or $_.WbSession -or $_.LanUdp -gt 0 })
     }
     # Proses mencurigakan (skor >= 2) diutamakan supaya tidak terpotong oleh batas 12 node
     $sorted = @($sel | Sort-Object -Property @{Expression={ $(if ($_.Score -ge 2) { 1000000000.0 } else { 0.0 }) + $(if ($_.WbSession) { 500000000.0 } else { 0.0 }) + [double]$_.Conns.Count * 1000000 + $_.IoBps }; Descending=$true})
@@ -1169,6 +1390,7 @@ function Get-DetailText($p) {
     [void]$sb.AppendLine('I/O         : ' + (Format-Rate $p.IoBps) + '  (termasuk jaringan, perkiraan)')
     [void]$sb.AppendLine('Thread      : ' + $p.Threads + '    Handle: ' + $p.Handles)
     [void]$sb.AppendLine('Port listen : ' + $p.Listen + '    Koneksi aktif: ' + $p.Conns.Count)
+    [void]$sb.AppendLine('Jaringan lokal (LAN): ' + $p.LanTcp + ' koneksi TCP, ' + $p.LanUdp + ' socket UDP')
     [void]$sb.AppendLine('Total data  : DL ' + (Format-Bytes $p.TotIn) + '    UL ' + (Format-Bytes $p.TotOut) + '  (TCP, sejak dipantau)')
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('Koneksi aktif:')
@@ -1197,6 +1419,76 @@ function Get-DetailText($p) {
     return $sb.ToString()
 }
 
+# Adaptor lokal yang aktif beserta IPv4-nya (LAN, Wi-Fi, hotspot). Jalur internet ditandai.
+function Get-LocalNetLines {
+    $out = @()
+    try {
+        foreach ($ni in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($ni.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+            if ($ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+            $props = $ni.GetIPProperties()
+            $v4 = @($props.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork })
+            if ($v4.Count -eq 0) { continue }
+            $gw = @($props.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and $_.Address.ToString() -ne '0.0.0.0' })
+            $line = '  ' + [string]$ni.Name + ' (' + [string]$ni.NetworkInterfaceType + ')   IP: ' + [string]$v4[0].Address.ToString()
+            if ($gw.Count -gt 0) { $line += '   Gateway: ' + [string]$gw[0].Address.ToString() + '   <- ' + $(if ($script:Lang -eq 'en') { 'internet route' } else { 'jalur internet' }) }
+            $out += $line
+        }
+    } catch {}
+    if ($out.Count -eq 0) { $out = @('  ' + $(if ($script:Lang -eq 'en') { '(no active adapter)' } else { '(tidak ada adaptor aktif)' })) }
+    return $out
+}
+
+function Get-HubDetailText {
+    $en = ($script:Lang -eq 'en')
+    if ($en) {
+        $T = @{ ttl='INTERNET CONNECTION (OUTBOUND)'; ttlOff='INTERNET CONNECTION'; wait='Waiting for data...'; needNet='Requires internet (public IP not checked yet)';
+            ip4='Public IP (IPv4)  : '; ip6='Public IP (IPv6)  : '; isp='ISP              : '; org='Organization     : '; as='AS               : ';
+            country='Country          : '; prov='Province         : '; city='City             : '; zip='Postal code      : '; tz='Time zone        : ';
+            coord='Coordinates      : '; hLocal='LOCAL CONNECTION (this PC)'; src='Internet data source: ip-api.com (requires internet)' }
+    } else {
+        $T = @{ ttl='KONEKSI INTERNET (KELUAR)'; ttlOff='KONEKSI INTERNET'; wait='Menunggu data...'; needNet='Butuh internet (IP publik belum bisa dicek)';
+            ip4='IP publik (IPv4)  : '; ip6='IP publik (IPv6)  : '; isp='ISP              : '; org='Organisasi       : '; as='AS               : ';
+            country='Negara           : '; prov='Provinsi         : '; city='Kota             : '; zip='Kode pos         : '; tz='Zona waktu       : ';
+            coord='Koordinat        : '; hLocal='KONEKSI LOKAL (PC ini)'; src='Sumber data internet: ip-api.com (perlu internet)' }
+    }
+    $dl = Format-Rate $script:NetDown; $ul = Format-Rate $script:NetUp
+    $local = @(Get-LocalNetLines)
+    if (-not $script:MyPub) {
+        $st = $T.wait
+        if ($script:MyPubOnline -eq $false) { $st = $T.needNet }
+        $lines = @($T.ttlOff, '', ('Status           : ' + $st), ('Download         : ' + $dl), ('Upload           : ' + $ul), '', $T.hLocal) + $local
+        return ($lines -join "`r`n")
+    }
+    $m = $script:MyPub
+    $v6 = '-'; if ($m.V6) { $v6 = $m.V6 }
+    $orgTxt = '-'; if ($m.Org) { $orgTxt = $m.Org }
+    $asTxt = '-'; if ($m.As) { $asTxt = $m.As }
+    $lines = @(
+        $T.ttl, '',
+        ($T.ip4 + $m.IP),
+        ($T.ip6 + $v6),
+        ($T.isp + $m.Isp),
+        ($T.org + $orgTxt),
+        ($T.as + $asTxt),
+        ($T.country + $m.Country),
+        ($T.prov + $m.Region),
+        ($T.city + $m.City),
+        ($T.zip + $m.Zip),
+        ($T.tz + $m.Tz),
+        ($T.coord + $m.Lat + ', ' + $m.Lon),
+        '',
+        ('Download         : ' + $dl),
+        ('Upload           : ' + $ul),
+        '',
+        $T.hLocal
+    ) + $local + @(
+        '',
+        $T.src
+    )
+    return ($lines -join "`r`n")
+}
+
 function Update-Detail {
     $txt = 'Klik sebuah bubble di visual untuk melihat detail lengkap proses.'
     if ($script:LastErr) { $txt = $script:LastErr }
@@ -1214,19 +1506,52 @@ function Update-Detail {
         }
         $txt = Get-DetailText $sp
     }
+    $script:MapUrl = ''
+    $wantMap = $false
+    if ($script:Selected -eq -2) {
+        $txt = Get-HubDetailText
+        if ($script:MyPub -and $script:MyPub.Lat -and $script:MyPub.Lon) {
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $latS = ([double]$script:MyPub.Lat).ToString($inv)
+            $lonS = ([double]$script:MyPub.Lon).ToString($inv)
+            $script:MapUrl = 'https://www.google.com/maps?q=' + $latS + ',' + $lonS
+            $lbl = $(if ($script:Lang -eq 'en') { 'Open coordinates in Google Maps: ' } else { 'Buka koordinat di Google Maps: ' })
+            $newLnk = $lbl + $latS + ', ' + $lonS
+            # Teks tautan hanya diganti bila berubah (mengubah visibilitas/teks memicu relayout dan kotak detail berkedip)
+            if ($lnkMap.Text -ne $newLnk) {
+                $lnkMap.Text = $newLnk
+                $lnkMap.Links.Clear()
+                [void]$lnkMap.Links.Add(0, $lnkMap.Text.Length, $script:MapUrl)
+            }
+            $wantMap = $true
+        }
+    }
+    if ($lnkMap.Visible -ne $wantMap) { $lnkMap.Visible = $wantMap }
     $txt = Tr $txt
-    if ($txtDetail.Text -ne $txt) {
-        # Simpan posisi scroll dan seleksi, lalu kembalikan setelah teks diganti (agar tidak loncat ke atas)
-        $firstLine = [Win32.DetailMsg]::SendMessage($txtDetail.Handle, 0xCE, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
+    # Saat kursor ada di kotak detail (atau kotak sedang difokus), pembaruan teks ditunda agar gulungan tidak ditimpa.
+    # Pilihan proses/hub yang baru tetap langsung tampil.
+    $ptr = $txtDetail.PointToClient([System.Windows.Forms.Control]::MousePosition)
+    $hoverNow = ($txtDetail.Focused -or $txtDetail.ClientRectangle.Contains($ptr))
+    $pauseText = ($hoverNow -and $script:DetailShownSel -eq $script:Selected -and $txtDetail.TextLength -gt 0)
+    if (-not $pauseText -and $txtDetail.Text -ne $txt) {
+        $script:DetailShownSel = $script:Selected
+        # Simpan posisi scroll dan seleksi, lalu pulihkan tanpa menggulir ke caret.
+        # Penggambaran dimatikan selama teks diganti agar kotak tidak bergerak sendiri (WM_SETREDRAW).
+        $h = $txtDetail.Handle
+        $firstLine = [Win32.DetailMsg]::SendMessage($h, 0xCE, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
         $selStart  = $txtDetail.SelectionStart
         $selLen    = $txtDetail.SelectionLength
+        [void][Win32.DetailMsg]::SendMessage($h, 0x0B, [IntPtr]::Zero, [IntPtr]::Zero)
         $txtDetail.Text = $txt
         $maxSel = $txtDetail.TextLength
-        $txtDetail.SelectionStart  = [math]::Min($selStart, $maxSel)
-        $txtDetail.SelectionLength = [math]::Max(0, [math]::Min($selLen, $maxSel - $txtDetail.SelectionStart))
-        $nowLine = [Win32.DetailMsg]::SendMessage($txtDetail.Handle, 0xCE, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
+        $s0 = [math]::Min($selStart, $maxSel)
+        $e0 = [math]::Min($selStart + $selLen, $maxSel)
+        [void][Win32.DetailMsg]::SendMessage($h, 0xB1, [IntPtr]$s0, [IntPtr]$e0)
+        $nowLine = [Win32.DetailMsg]::SendMessage($h, 0xCE, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
         $delta = $firstLine - $nowLine
-        if ($delta -ne 0) { [void][Win32.DetailMsg]::SendMessage($txtDetail.Handle, 0xB6, [IntPtr]::Zero, [IntPtr]$delta) }
+        if ($delta -ne 0) { [void][Win32.DetailMsg]::SendMessage($h, 0xB6, [IntPtr]::Zero, [IntPtr]$delta) }
+        [void][Win32.DetailMsg]::SendMessage($h, 0x0B, [IntPtr]1, [IntPtr]::Zero)
+        $txtDetail.Invalidate()
     }
 }
 
@@ -1393,7 +1718,9 @@ function Update-Tab {
     $lvCur = Get-TabLv $cur
     $st = $null
     if ($lvCur) { $st = Get-LvState $lvCur }
+    $swT = [System.Diagnostics.Stopwatch]::StartNew()
     Build-TabContent $cur
+    if ($swT.ElapsedMilliseconds -gt 50) { Write-Timing ('Build-TabContent ' + $key + ' ' + $swT.ElapsedMilliseconds + ' ms') }
     if ($lvCur) { Set-LvState $lvCur $st }
 }
 
@@ -1441,7 +1768,7 @@ function Build-TabContent($cur) {
         foreach ($e in $script:IpRows) {
             $tagColor = Get-Col 255 225 230 240
             if ($e.Kind -eq 'publik') { $tagColor = Get-Col 255 120 200 255 }
-            Add-Item $lvIp @($e.IP, [string]$script:RdnsCache[$e.IP], $e.Kind, [string]$e.N, $e.Ports, $e.Procs, $e.States) $e.IP $tagColor
+            Add-Item $lvIp @($e.IP, [string]$script:RdnsCache[$e.IP], $e.Kind, [string]$e.N, $e.Ports, $e.Procs, $e.States, (Format-Rate $e.Dl), (Format-Rate $e.Ul)) $e.IP $tagColor
         }
         $lvIp.EndUpdate(); Sort-List $lvIp
     } elseif ($cur -eq $tpSus) {
@@ -1479,19 +1806,25 @@ function Draw-Series($g, $hist, [int]$idx, $color, [int]$sx, [int]$sy, [int]$sw,
 }
 
 function Render-Layer([int]$W, [int]$H) {
+    if ($script:BgBase -and ($script:BgBase.Width -ne $W -or $script:BgBase.Height -ne $H)) { $script:BgBase.Dispose(); $script:BgBase = $null }
+    if ($null -eq $script:BgBase) {
+        $script:BgBase = New-Object System.Drawing.Bitmap -ArgumentList @($W, $H)
+        $gb = [System.Drawing.Graphics]::FromImage($script:BgBase)
+        $gb.SmoothingMode = 'AntiAlias'
+        $rectB = New-Object System.Drawing.Rectangle -ArgumentList @(0, 0, $W, $H)
+        $bgb = New-Object System.Drawing.Drawing2D.LinearGradientBrush -ArgumentList @($rectB, (Get-Col 255 16 20 32), (Get-Col 255 5 7 12), [single]90)
+        $gb.FillRectangle($bgb, $rectB); $bgb.Dispose()
+        $gp = Get-Pen 22 90 140 220 1
+        for ($gx = 0; $gx -lt $W; $gx += 40) { $gb.DrawLine($gp, $gx, 0, $gx, $H) }
+        for ($gy = 0; $gy -lt $H; $gy += 40) { $gb.DrawLine($gp, 0, $gy, $W, $gy) }
+        $gb.Dispose()
+    }
     if ($script:Layer) { $script:Layer.Dispose() }
     $bmp = New-Object System.Drawing.Bitmap -ArgumentList @($W, $H)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = 'AntiAlias'
     $g.TextRenderingHint = 'ClearTypeGridFit'
-
-    $rect = New-Object System.Drawing.Rectangle -ArgumentList @(0, 0, $W, $H)
-    $bgb = New-Object System.Drawing.Drawing2D.LinearGradientBrush -ArgumentList @($rect, (Get-Col 255 16 20 32), (Get-Col 255 5 7 12), [single]90)
-    $g.FillRectangle($bgb, $rect); $bgb.Dispose()
-
-    $gp = Get-Pen 22 90 140 220 1
-    for ($gx = 0; $gx -lt $W; $gx += 40) { $g.DrawLine($gp, $gx, 0, $gx, $H) }
-    for ($gy = 0; $gy -lt $H; $gy += 40) { $g.DrawLine($gp, 0, $gy, $W, $gy) }
+    $g.DrawImageUnscaled($script:BgBase, 0, 0)
 
     $legend = 'Garis cyan = publik  |  ungu = lokal  |  merah = port curiga  |  partikel hijau = download  |  oranye = upload  |  bubble = risiko  |  proses lokal: ' + $script:LocalCount
     $g.DrawString((Tr $legend), $fontS, $brDim, 12, 6)
@@ -1571,7 +1904,11 @@ function Draw-Loading($g, [int]$CW, [int]$CH) {
 }
 
 function Draw-Canvas($g, [int]$CW, [int]$CH) {
-    if ($script:LayerDirty -or $script:LayerW -ne $CW -or $script:LayerH -ne $CH) { Render-Layer $CW $CH }
+    if ($script:LayerDirty -or $script:LayerW -ne $CW -or $script:LayerH -ne $CH) {
+        $swL = [System.Diagnostics.Stopwatch]::StartNew()
+        Render-Layer $CW $CH
+        if ($swL.ElapsedMilliseconds -gt 50) { Write-Timing ('Render-Layer ' + $swL.ElapsedMilliseconds + ' ms') }
+    }
     $g.DrawImageUnscaled($script:Layer, 0, 0)
     $g.SmoothingMode = 'AntiAlias'
     $g.TranslateTransform([single]$script:PanX, [single]$script:PanY)
@@ -1598,22 +1935,29 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
         $script:PenArcUl.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
         $script:PenTrack = New-Object System.Drawing.Pen -ArgumentList @((Get-Col 255 30 42 60), [single]6)
     }
+    # Warna hub mengikuti arah trafik: biru = download, oranye = upload, bergantian saat dua arah sama-sama besar
+    $hubUp = ($script:DispUl -gt $script:DispDl)
+    $mxH = [math]::Max([double]$script:DispDl, [double]$script:DispUl); $mnH = [math]::Min([double]$script:DispDl, [double]$script:DispUl)
+    if (($mxH -ge 1024) -and ($mnH -ge 0.3 * $mxH)) { $hubUp = ([math]::Sin($fr * (0.05 + 0.25 * $dlE)) -lt 0) }
+    if ($hubUp) { $hR = 255; $hG = [int](170 - 70 * $ulEnergy); $hB = [int](40 - 25 * $ulEnergy) }
+    else { $hR = 0; $hG = [int](200 - 90 * $dlE); $hB = 255 }
+    $actE = [math]::Max($dlE, $ulEnergy)
     # Cahaya lembut berlapis
     for ($k = 7; $k -ge 1; $k--) {
         $rr = [single](40 + $k * 6 + $pulse)
-        $g.FillEllipse((Get-Brush ([int](9 * (8 - $k))) 0 200 255), $hx - $rr, $hy - $rr, 2 * $rr, 2 * $rr)
+        $g.FillEllipse((Get-Brush ([int](9 * (8 - $k))) $hR $hG $hB), $hx - $rr, $hy - $rr, 2 * $rr, 2 * $rr)
     }
     # Radar sweep: irisan tipis yang berputar
     $sweepA = [single](($fr * 4) % 360)
-    $g.FillPie((Get-Brush 26 0 210 255), [single]($hx - 92), [single]($hy - 92), [single]184, [single]184, $sweepA, [single]40)
+    $g.FillPie((Get-Brush 26 $hR $hG $hB), [single]($hx - 92), [single]($hy - 92), [single]184, [single]184, $sweepA, [single]40)
     $sa = $sweepA * [math]::PI / 180
-    $g.DrawLine((Get-Pen 170 0 210 255 1), [single]$hx, [single]$hy, [single]($hx + [math]::Cos($sa) * 92), [single]($hy + [math]::Sin($sa) * 92))
+    $g.DrawLine((Get-Pen 170 $hR $hG $hB 1), [single]$hx, [single]$hy, [single]($hx + [math]::Cos($sa) * 92), [single]($hy + [math]::Sin($sa) * 92))
     # Cincin denyut yang memancar keluar, lebih cepat saat trafik tinggi
     $spd = 0.01 + 0.09 * $dlE
     for ($i = 0; $i -lt 3; $i++) {
         $f = (($fr * $spd) + $i / 3.0) % 1
         $r3 = [single](42 + $f * 50)
-        $g.DrawEllipse((Get-Pen ([int]((150 + 80 * $dlE) * (1 - $f))) 0 210 255 1), [single]($hx - $r3), [single]($hy - $r3), [single](2 * $r3), [single](2 * $r3))
+        $g.DrawEllipse((Get-Pen ([int]((150 + 80 * $actE) * (1 - $f))) $hR $hG $hB 1), [single]($hx - $r3), [single]($hy - $r3), [single](2 * $r3), [single](2 * $r3))
     }
     # Tick yang berputar pelan di sekeliling hub
     $rot = $fr * 0.8
@@ -1622,6 +1966,14 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
         $len = 64
         if ($t % 4 -eq 0) { $len = 68 }
         $g.DrawLine((Get-Pen 80 120 200 230 1), [single]($hx + [math]::Cos($a) * 62), [single]($hy + [math]::Sin($a) * 62), [single]($hx + [math]::Cos($a) * $len), [single]($hy + [math]::Sin($a) * $len))
+    }
+    # Paket data yang berputar di sekeliling bola: makin cepat dan makin terang saat trafik tinggi
+    $pk = 8
+    for ($q = 0; $q -lt $pk; $q++) {
+        $pa = ($fr * (1.5 + 6 * $actE) + $q * (360 / $pk)) * [math]::PI / 180
+        $pr = 74 + 4 * [math]::Sin($fr * 0.1 + $q)
+        $px = $hx + [math]::Cos($pa) * $pr; $py = $hy + [math]::Sin($pa) * $pr
+        $g.FillEllipse((Get-Brush ([int](90 + 150 * $actE)) $hR $hG $hB), [single]($px - 2.5), [single]($py - 2.5), 5, 5)
     }
     # Gauge download (hijau) dan upload (oranye), mengikuti proporsi trafik dan bergerak halus
     $tot = [double]$script:DispDl + [double]$script:DispUl
@@ -1640,10 +1992,20 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
     $g.FillEllipse((Get-Brush 255 14 50 80), $hx - 43, $hy - 43, 86, 86)
     $g.DrawEllipse((Get-Pen 255 0 210 255 2), $hx - 43, $hy - 43, 86, 86)
     $netAct = Get-Activity $script:NetDown $script:NetUp
-    Draw-CenterText $g 'INTERNET' $fontM (Get-Brush 255 150 240 255) $hx ($hy - 29)
-    Draw-CenterText $g $netAct $fontS (Get-ActBrush $netAct) $hx ($hy - 13)
-    Draw-CenterText $g ('DL ' + (Format-Rate $script:NetDown)) $fontS (Get-Brush 255 150 240 255) $hx ($hy + 1)
-    Draw-CenterText $g ('UL ' + (Format-Rate $script:NetUp)) $fontS (Get-Brush 255 150 240 255) $hx ($hy + 15)
+    $ispTxt = 'Looking up ISP...'
+    if ($script:MyPub) {
+        $ispTxt = [string]$script:MyPub.Isp -replace '^PT\.?\s+', '' -replace '\s+Tbk\.?$', ''
+        if ($ispTxt.Length -gt 44) { $ispTxt = $ispTxt.Substring(0, 43) + '...' }
+    } elseif ($script:MyPubOnline -eq $false) { $ispTxt = 'requires internet' }
+    Draw-CenterText $g 'INTERNET' $fontM (Get-Brush 255 150 240 255) $hx ($hy - 30)
+    $ispSz = $g.MeasureString($ispTxt, $fontIsp)
+    $ispX = [single]($hx - $ispSz.Width / 2)
+    $ispY = [single]($hy + 66)
+    $g.FillRectangle((Get-Brush 215 4 10 18), [single]($ispX - 3), $ispY, [single]($ispSz.Width + 6), [single]($ispSz.Height - 2))
+    $g.DrawString($ispTxt, $fontIsp, (Get-Brush 255 255 80 80), $ispX, $ispY)
+    Draw-CenterText $g $netAct $fontS (Get-ActBrush $netAct) $hx ($hy - 16)
+    Draw-CenterText $g ('DL ' + (Format-Rate $script:NetDown)) $fontS (Get-Brush 255 150 240 255) $hx ($hy - 2)
+    Draw-CenterText $g ('UL ' + (Format-Rate $script:NetUp)) $fontS (Get-Brush 255 150 240 255) $hx ($hy + 12)
 
     $nodes = @($script:Nodes)
     $lblQueue = New-Object System.Collections.ArrayList
@@ -1883,6 +2245,7 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
         }
         if ($nd.WbSession -and $nconn -eq 0) { $stName = 'SESI WINBOX'; $stBrush = Get-Brush 255 0 210 255 }
         $stLbl = $stName + $rl
+        if ($nd.LanTcp -gt 0 -or $nd.LanUdp -gt 0) { $stLbl = $stLbl + '  LAN' }
         [void]$lblQueue.Add(@([string]$stLbl, $fontS, $stBrush, [single]$x, [single]($y + $rad + 15), $true, $true))
         if ($script:EstOk) {
             $rateLbl = 'DL ' + (Format-Rate $dlN) + '  UL ' + (Format-Rate $ulN)
@@ -2241,6 +2604,7 @@ function New-Btn($text, $x, $y) {
 $fontS    = New-Object System.Drawing.Font('Segoe UI', 7.5)
 $fontM    = New-Object System.Drawing.Font('Segoe UI', 8.5, [System.Drawing.FontStyle]::Bold)
 $fontT    = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
+$fontIsp  = New-Object System.Drawing.Font('Segoe UI', 8.5, [System.Drawing.FontStyle]::Bold)
 $fontMono = New-Object System.Drawing.Font('Consolas', 9)
 $brWhite  = New-Object System.Drawing.SolidBrush (Get-Col 255 235 240 250)
 $brDim    = New-Object System.Drawing.SolidBrush (Get-Col 255 140 150 170)
@@ -2341,6 +2705,15 @@ try {
     })
     $miRoute.Add_Click({
         $id = Get-CtxPid
+        if ($id -eq -2) {
+            if (-not $script:MyPub -or -not $script:MyPub.IP) {
+                [void][System.Windows.Forms.MessageBox]::Show($(if ($script:Lang -eq 'en') { 'Public IP is not available yet. Wait a moment or check the internet connection.' } else { 'IP publik belum tersedia. Tunggu sebentar atau cek koneksi internet.' }), 'Rute')
+                return
+            }
+            $tabs.SelectedTab = $tpRoute
+            Start-Trace ([string]$script:MyPub.IP) $(if ($script:Lang -eq 'en') { 'internet connection' } else { 'koneksi internet' })
+            return
+        }
         if ($id -le 0 -or -not $script:ByPid.ContainsKey($id)) { return }
         $p = $script:ByPid[$id]
         $target = $null
@@ -2459,7 +2832,16 @@ try {
         Set-ZoomAt ($script:Zoom * $f) $e.X $e.Y
     })
     $canvas.Add_MouseDown({ param($s, $e)
-        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { $script:CtxPid = Find-Hit $e.X $e.Y; return }
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+            $script:CtxPid = Find-Hit $e.X $e.Y
+            if ($script:CtxPid -lt 0) {
+                $rxSX = [double]$script:PanX + [int]($s.Width * 0.86) * [double]$script:Zoom
+                $rxSY = [double]$script:PanY + [int]($s.Height * 0.5) * [double]$script:Zoom
+                $rdX = [double]$e.X - $rxSX; $rdY = [double]$e.Y - $rxSY
+                if ([math]::Sqrt($rdX * $rdX + $rdY * $rdY) -le 95 * [double]$script:Zoom) { $script:CtxPid = -2 }
+            }
+            return
+        }
         if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
         $chipName = Find-Chip $e.X $e.Y
         if ($chipName -like 'Zoom*') { Do-Zoom $chipName; return }
@@ -2472,6 +2854,11 @@ try {
             Update-Nodes
             return
         }
+        # Klik bola INTERNET membuka tab Info IP remote (sumber koneksi internet)
+        $hubSX = [double]$script:PanX + [int]($s.Width * 0.86) * [double]$script:Zoom
+        $hubSY = [double]$script:PanY + [int]($s.Height * 0.5) * [double]$script:Zoom
+        $hubDX = [double]$e.X - $hubSX; $hubDY = [double]$e.Y - $hubSY
+        if ([math]::Sqrt($hubDX * $hubDX + $hubDY * $hubDY) -le 95 * [double]$script:Zoom) { $script:Selected = -2; Update-Detail; $script:tabs.SelectedTab = $script:tpDetail; return }
         $hit = Find-Hit $e.X $e.Y
         if ($hit -ge 0) {
             if ($script:Selected -eq $hit) { $script:Selected = -1 } else { $script:Selected = $hit }
@@ -2485,12 +2872,12 @@ try {
         Update-Detail
     })
 
-    $tabs = New-Object System.Windows.Forms.TabControl
+    $tabs = $script:tabs = New-Object System.Windows.Forms.TabControl
     $tabs.Dock = 'Fill'
     $tpDetail = New-Object System.Windows.Forms.TabPage 'Detail proses'
     $tpApp    = New-Object System.Windows.Forms.TabPage 'Aplikasi desktop'
     $tpConn   = New-Object System.Windows.Forms.TabPage 'Koneksi'
-    $tpIp     = New-Object System.Windows.Forms.TabPage 'IP remote'
+    $tpIp     = $script:tpIp = New-Object System.Windows.Forms.TabPage 'IP remote'
     $tpSus    = New-Object System.Windows.Forms.TabPage 'Mencurigakan'
     $tpAll    = New-Object System.Windows.Forms.TabPage 'Semua proses'
     $tpNic    = New-Object System.Windows.Forms.TabPage 'Info jaringan'
@@ -2531,9 +2918,25 @@ try {
     $txtDetail.Font = $fontMono
     [void]$tpDetail.Controls.Add($txtDetail)
 
+    $lnkMap = New-Object System.Windows.Forms.LinkLabel
+    $lnkMap.Dock = 'Bottom'
+    $lnkMap.Height = 28
+    $lnkMap.Padding = New-Object System.Windows.Forms.Padding 8, 4, 8, 4
+    $lnkMap.BackColor = Get-Col 255 22 25 34
+    $lnkMap.LinkColor = Get-Col 255 90 200 255
+    $lnkMap.ActiveLinkColor = Get-Col 255 255 255 255
+    $lnkMap.VisitedLinkColor = Get-Col 255 90 200 255
+    $lnkMap.LinkBehavior = 'HoverUnderline'
+    $lnkMap.Font = $fontMono
+    # Rendering kompatibel: area tautan memakai pengukuran GDI yang sama dengan teks yang digambar (tidak terpotong di akhir)
+    $lnkMap.UseCompatibleTextRendering = $true
+    $lnkMap.Visible = $false
+    $lnkMap.Add_LinkClicked({ if ($script:MapUrl) { Start-Process $script:MapUrl } })
+    [void]$tpDetail.Controls.Add($lnkMap)
+
     $lvApp  = New-LV @('Aplikasi','Judul jendela','PID','Memori MB','CPU %','I/O','Risiko') @(160,300,70,90,70,110,80)
     $lvConn = New-LV @('Proses','PID','Proto','Lokal','Remote','Host','Status','Jenis','I/O proses','Risiko') @(150,60,55,150,170,200,95,70,110,80)
-    $lvIp   = New-LV @('IP remote','Nama host','Jenis','Koneksi','Port','Proses','Status') @(140,240,70,70,140,260,140)
+    $lvIp   = New-LV @('IP remote','Nama host','Jenis','Koneksi','Port','Proses','Status','DL','UL') @(140,220,70,70,120,220,120,90,90)
     $lvSus  = New-LV @('Proses','PID','Risiko','Skor','Alasan','Path') @(160,70,80,60,330,400)
     $lvAll  = New-LV @('Proses','PID','PPID','User','Memori MB','CPU %','I/O','Thread','Koneksi','Listen','Risiko','Path') @(150,60,60,150,85,60,100,60,65,60,75,360)
 
@@ -2576,7 +2979,15 @@ try {
 
     $tmrAnim = New-Object System.Windows.Forms.Timer
     $tmrAnim.Interval = 40
-    $tmrAnim.Add_Tick({ if ($form.WindowState -ne 'Minimized') { $script:Frame++; $canvas.Invalidate() } })
+    $tmrAnim.Add_Tick({
+    if ($form.WindowState -ne 'Minimized') {
+        $script:Frame++
+        # Bersihkan cache GDI secara berkala di sela-sela paint (aman, tidak sedang dipakai menggambar)
+        if ($script:BrCache.Count -gt 300) { foreach ($x in $script:BrCache.Values) { $x.Dispose() }; $script:BrCache = @{} }
+        if ($script:PenCache.Count -gt 300) { foreach ($x in $script:PenCache.Values) { $x.Dispose() }; $script:PenCache = @{} }
+        $canvas.Invalidate()
+    }
+})
 
     $form.Add_FormClosed({
         $tmrData.Stop(); $tmrPoll.Stop(); $tmrAnim.Stop()
