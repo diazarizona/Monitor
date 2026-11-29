@@ -82,6 +82,7 @@ $CollectorScript = @'
 $global:Cores         = [math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS)
 $global:SysRoot       = ([string]$env:SystemRoot).ToLower()
 $global:SuspPorts     = @(4444, 1337, 31337, 5555, 6666, 6667, 9001, 12345, 54321)
+$global:RiskyInPorts  = @{ 21 = 'FTP tanpa enkripsi'; 23 = 'Telnet tanpa enkripsi'; 445 = 'berbagi file (SMB) terbuka ke jaringan'; 3389 = 'Remote Desktop terbuka ke jaringan'; 5900 = 'VNC terbuka ke jaringan' }
 $global:SysNames      = @('svchost.exe','lsass.exe','csrss.exe','winlogon.exe','services.exe','smss.exe','wininit.exe')
 $global:OfficeParents = @('winword.exe','excel.exe','powerpnt.exe','outlook.exe','acrord32.exe','msaccess.exe')
 $global:ScriptHosts   = @('cmd.exe','powershell.exe','pwsh.exe','wscript.exe','cscript.exe','mshta.exe','rundll32.exe','regsvr32.exe','certutil.exe','bitsadmin.exe')
@@ -198,7 +199,16 @@ function Get-Autoruns {
         }
     } catch { }
     $paths = @{}
-    foreach ($it in $items) { if ($it.Exe) { $paths[([string]$it.Exe).ToLower()] = 1 } }
+    $curIt = $null
+    try {
+        foreach ($it in $items) {
+            $curIt = $it
+            if ($it.Exe) { $paths[([string]$it.Exe).ToLower()] = 1 }
+        }
+    } catch {
+        $tp = 'null'; if ($curIt -and $curIt.Exe) { $tp = $curIt.Exe.GetType().FullName }
+        Write-Error ('Autorun: ' + $_.Exception.Message + ' | nama: ' + [string]$curIt.Name + ' | tipe exe: ' + $tp + ' | perintah: ' + [string]$curIt.Command)
+    }
     $global:AutoPaths = $paths
     $global:AutoCache = @($items)
     return $global:AutoCache
@@ -328,6 +338,56 @@ function Get-DnsByPid {
     return $out
 }
 
+# Port HTTP.sys: daftar port yang terdaftar dan PID yang terpasang di antrean permintaan (netsh)
+function Get-HttpInfo {
+    $ports = @{}
+    $qpids = @()
+    $inQ = $false
+    foreach ($ln in @(netsh http show servicestate 2>$null)) {
+        $t = [string]$ln
+        if ($t -match '^\s*HTTPS?://[^:/]+:(\d+)') { $ports[[int]$matches[1]] = 1; $inQ = $false; continue }
+        if ($t -match 'Process IDs:') { $inQ = $true; continue }
+        if ($inQ) {
+            if ($t -match '^\s+(\d+)\s*$') { $qpids += [int]$matches[1]; continue }
+            $inQ = $false
+        }
+    }
+    $global:HttpPorts = $ports
+    $global:HttpQueuePids = @($qpids | Sort-Object -Unique)
+}
+
+# Nama layanan Windows per PID
+function Get-SvcMap {
+    $map = @{}
+    foreach ($sv in (Get-WmiObject Win32_Service)) {
+        $sp = [int]$sv.ProcessId
+        if ($sp -le 0) { continue }
+        if (-not $map.ContainsKey($sp)) { $map[$sp] = @() }
+        $map[$sp] += [string]$sv.DisplayName
+    }
+    $global:SvcByPid = $map
+}
+
+# Nama penerbit dari tanda tangan digital (CN), dengan cache per path
+function Get-Publisher([string]$path) {
+    if (-not $path) { return '' }
+    $k = $path.ToLower()
+    if ($global:PubCache.ContainsKey($k)) { return [string]$global:PubCache[$k] }
+    if ($global:SigBudget -le 0) { return '' }
+    $global:SigBudget--
+    $pub = ''
+    try {
+        $sig = Get-AuthenticodeSignature -FilePath $path
+        if ($sig.SignerCertificate) {
+            $m = [regex]::Match([string]$sig.SignerCertificate.Subject, 'CN=([^,]+)')
+            if ($m.Success) { $pub = $m.Groups[1].Value }
+        }
+        if ([string]$sig.Status -ne 'Valid') { $pub = ($pub + ' (tanda tangan: ' + [string]$sig.Status + ')').Trim() }
+    } catch { }
+    $global:PubCache[$k] = $pub
+    return $pub
+}
+
 function Collect-Data {
     $global:SigBudget = 8
 
@@ -358,6 +418,7 @@ function Collect-Data {
             Pid        = $id
             PPid       = [int]$w.ParentProcessId
             Name       = [string]$w.Name
+            WbSession  = ([string]$w.Name -match '^winbox' -and [string]$titles[$id] -match '@')
             Path       = [string]$w.ExecutablePath
             CmdLine    = [string]$w.CommandLine
             MemMB      = [math]::Round(([double]$w.WorkingSetSize) / 1MB, 1)
@@ -386,11 +447,21 @@ function Collect-Data {
 
     $rows   = @()
     $listen = @{}
+    $listRows = @()
     foreach ($ln in (netstat -ano)) {
         if ($ln -match '^\s*(TCP|UDP)\s+(\S+)\s+(\S+)\s+(?:(\S+)\s+)?(\d+)\s*$') {
             $proto = $matches[1]; $loc = $matches[2]; $rem = $matches[3]
             $state = [string]$matches[4]; $cpid = [int]$matches[5]
-            if ($state -eq 'LISTENING') { $listen[$cpid] = 1 + [int]$listen[$cpid]; continue }
+            if ($state -eq 'LISTENING') {
+                $listen[$cpid] = 1 + [int]$listen[$cpid]
+                $la0 = Split-Addr $loc
+                $listRows += New-Object PSObject -Property @{ Proto = $proto; LAddr = $la0[0]; LPort = $la0[1]; Pid = $cpid }
+                continue
+            }
+            if ($proto -eq 'UDP') {
+                $la1 = Split-Addr $loc
+                if ($la1[1] -gt 0) { $listRows += New-Object PSObject -Property @{ Proto = 'UDP'; LAddr = $la1[0]; LPort = $la1[1]; Pid = $cpid } }
+            }
             if (-not $state) { $state = '-' }
             $ra = Split-Addr $rem
             if ($ra[1] -eq 0) { continue }
@@ -407,6 +478,62 @@ function Collect-Data {
         }
     }
     foreach ($o in $list) { $o.Listen = [int]$listen[$o.Pid] }
+
+    # Port terbuka: jangkauan, tingkat risiko, dan pemilik port (termasuk antrean HTTP.sys)
+    if ($null -eq $global:PortCycle) {
+        $global:PortCycle = 0; $global:HttpPorts = @{}; $global:HttpQueuePids = @()
+        $global:SvcByPid = @{}; $global:PubCache = @{}
+    }
+    if (($global:PortCycle % 20) -eq 0) { Get-HttpInfo; Get-SvcMap }
+    $global:PortCycle++
+
+    $portRows = @()
+    $seenPort = @{}
+    foreach ($lr in $listRows) {
+        $lk = $lr.Proto + ':' + $lr.LAddr + ':' + $lr.LPort + ':' + $lr.Pid
+        if ($seenPort.ContainsKey($lk)) { continue }
+        $seenPort[$lk] = 1
+        $lpn = [int]$lr.LPort
+        $wide = (@('0.0.0.0', '[::]', '::', '*') -contains $lr.LAddr)
+        $reach = 'Lokal saja'
+        if ($wide) { $reach = 'Semua antarmuka' }
+        $lvl = 0; $note = ''
+        if ($global:SuspPorts -contains $lpn) { $lvl = 2; $note = 'port sering dipakai backdoor' }
+        elseif ($wide -and $global:RiskyInPorts.ContainsKey($lpn)) { $lvl = 1; $note = [string]$global:RiskyInPorts[$lpn] }
+
+        $pidNum = [int]$lr.Pid
+        $pn = ''; $pp = ''
+        if ($byPid.ContainsKey($pidNum)) { $pn = $byPid[$pidNum].Name; $pp = $byPid[$pidNum].Path }
+
+        $owner = ''; $svcText = ''; $pubText = ''
+        if ($pidNum -eq 4 -and $global:HttpPorts.ContainsKey($lpn)) {
+            $names = @(); $svcs = @(); $pubPath = ''
+            foreach ($cp in $global:HttpQueuePids) {
+                $ci = [int]$cp
+                $cn = [string]$ci
+                if ($byPid.ContainsKey($ci)) {
+                    $cn = [string]$byPid[$ci].Name + ' (' + $ci + ')'
+                    if (-not $pubPath) { $pubPath = [string]$byPid[$ci].Path }
+                }
+                $names += $cn
+                if ($global:SvcByPid.ContainsKey($ci)) { $svcs += @($global:SvcByPid[$ci]) }
+            }
+            if ($names.Count -gt 0) { $owner = 'HTTP.sys: ' + ($names -join ', ') }
+            else { $owner = 'HTTP.sys (pemilik tidak diketahui)' }
+            $svcText = ($svcs -join ', ')
+            $pubText = Get-Publisher $pubPath
+        } else {
+            if ($pidNum -eq 4) { $owner = 'System (kernel)' } else { $owner = $pn + ' (' + $pidNum + ')' }
+            if ($global:SvcByPid.ContainsKey($pidNum)) { $svcText = (@($global:SvcByPid[$pidNum]) -join ', ') }
+            $pubText = Get-Publisher $pp
+        }
+
+        $portRows += New-Object PSObject -Property @{
+            Proto = $lr.Proto; LAddr = $lr.LAddr; LPort = $lpn; Pid = $pidNum
+            Name = $pn; Owner = $owner; Svc = $svcText; Pub = $pubText; Path = $pp
+            Reach = $reach; Level = $lvl; Note = $note
+        }
+    }
 
     # Byte masuk/keluar per koneksi TCP untuk arah download/upload (butuh Administrator)
     if ($global:EstType) {
@@ -490,13 +617,29 @@ function Collect-Data {
     }
     $ipList = @($ipList | Sort-Object -Property N -Descending)
 
-    $down = 0.0; $up = 0.0
-    foreach ($nic in (Get-WmiObject Win32_PerfFormattedData_Tcpip_NetworkInterface)) {
+    # Total adapter dihitung dari selisih counter mentah (kumulatif) per detik.
+    # Nilai 'Persec' terformat sering 0 jika dibaca dengan interval pendek, jadi tidak dipakai lagi.
+    $rawIn = 0.0; $rawOut = 0.0
+    foreach ($nic in (Get-WmiObject Win32_PerfRawData_Tcpip_NetworkInterface)) {
         $nm = [string]$nic.Name
         if ($nm -match 'Loopback|isatap|Teredo|6to4|Pseudo') { continue }
-        $down += [double]$nic.BytesReceivedPersec
-        $up   += [double]$nic.BytesSentPersec
+        $rawIn  += [double]$nic.BytesReceivedPersec
+        $rawOut += [double]$nic.BytesSentPersec
     }
+    $nowT = [DateTime]::UtcNow
+    $down = 0.0; $up = 0.0
+    if ($global:NicPrev) {
+        $dtN = ($nowT - $global:NicPrev.T).TotalSeconds
+        if ($dtN -gt 0.2) {
+            $down = [math]::Max(0.0, ($rawIn - $global:NicPrev.In) / $dtN)
+            $up   = [math]::Max(0.0, ($rawOut - $global:NicPrev.Out) / $dtN)
+        }
+    }
+    $global:NicPrev = @{ In = $rawIn; Out = $rawOut; T = $nowT }
+    # Total adapter tidak boleh lebih kecil dari jumlah laju per koneksi TCP
+    $connDl = 0.0; $connUl = 0.0
+    foreach ($cr in $rows) { $connDl += [double]$cr.Dl; $connUl += [double]$cr.Ul }
+    $down = [math]::Max($down, $connDl); $up = [math]::Max($up, $connUl)
 
     $ads = @()
     foreach ($a in (Get-WmiObject Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=true')) {
@@ -530,6 +673,7 @@ function Collect-Data {
         EstOk    = [bool]$global:EstOk
         Dns      = (Get-DnsByPid)
         Autoruns = $autos
+        Ports    = @($portRows)
     }
 }
 '@
@@ -540,6 +684,7 @@ $script:ByPid      = @{}
 $script:NetRows    = @()
 $script:IpRows     = @()
 $script:Suspect    = @()
+$script:PortRows = @()
 $script:Nodes      = @()
 $script:Tone       = @{}
 $script:SuspPorts  = @(4444, 1337, 31337, 5555, 6666, 6667, 9001, 12345, 54321)
@@ -579,12 +724,14 @@ $script:LastKey    = ''
 $script:Flow       = @{}
 $script:CtxPid    = -1
 $script:EstOk      = $false
+$script:Loaded     = $false
 $script:NetAct    = 'IDLE'
 $script:DragPid   = -1
 $script:TrJob     = $null
 $script:TrCache   = @{}
 $script:TrIp      = ''
 $script:PillLbl   = @{}
+$script:SearchText = @{}
 
 function Get-Col($a, $r, $g, $b) { return [System.Drawing.Color]::FromArgb([int]$a, [int]$r, [int]$g, [int]$b) }
 
@@ -654,6 +801,201 @@ function Format-Rate($b) {
     return ('{0:N0} B/s' -f $v)
 }
 
+# ---------- Bahasa (Indonesia / English) ----------
+$script:Lang = 'id'
+$script:LangFile = Join-Path $AppDir 'lang.txt'
+try { if (Test-Path $script:LangFile) { if ((Get-Content -Path $script:LangFile -Raw).Trim() -eq 'en') { $script:Lang = 'en' } } } catch {}
+$script:Orig = @{}
+$script:I18n = @(
+    @('BORNEO MONITOR PROSES', 'BORNEO MONITOR PROCESS'),
+    @('Borneo Monitor Proses', 'Borneo Monitor Process'),
+    @('Detail proses', 'Process details'),
+    @('Aplikasi desktop', 'Desktop apps'),
+    @('Koneksi aktif', 'Active connections'),
+    @('Koneksi', 'Connections'),
+    @('IP remote', 'Remote IP'),
+    @('Mencurigakan', 'Suspicious'),
+    @('Semua proses', 'All processes'),
+    @('Info jaringan', 'Network info'),
+    @('Rute jaringan', 'Network route'),
+    @('Port terbuka', 'Open ports'),
+    @('Jaringan', 'Network'),
+    @('Semua antarmuka', 'All interfaces'),
+    @('Semua', 'All'),
+    @('Susun ulang', 'Rearrange'),
+    @('Ekspor', 'Export'),
+    @('Cari:', 'Search:'),
+    @('Proses: ', 'Processes: '),
+    @('Internet: menunggu data', 'Internet: waiting for data'),
+    @('Internet: ', 'Internet: '),
+    @(' proses / ', ' processes / '),
+    @(' koneksi / ', ' connections / '),
+    @('Total bandwidth semua adapter (kecuali loopback/tunnel)', 'Total bandwidth of all adapters (except loopback/tunnel)'),
+    @('Mengumpulkan data pertama', 'Collecting first data'),
+    @('Memuat data...', 'Loading data...'),
+    @('Update: -', 'Updated: -'),
+    @('Update ', 'Updated '),
+    @('Error data: lihat tab Detail', 'Data error: see the Details tab'),
+    @('Error saat mengambil data:', 'Error while fetching data:'),
+    @('Terjadi kesalahan:', 'An error occurred:'),
+    @('Detail tersimpan di: ', 'Details saved in: '),
+    @('Laporan disimpan:', 'Report saved:'),
+    @('Terbatas (non-admin)', 'Limited (non-admin)'),
+    @('Klik sebuah bubble di visual untuk melihat detail lengkap proses.', 'Click a bubble in the visual to see full process details.'),
+    @('Hentikan proses ini', 'Stop this process'),
+    @('Buka lokasi file', 'Open file location'),
+    @('Tampilkan detail', 'Show details'),
+    @('Salin detail ke clipboard', 'Copy details to clipboard'),
+    @('Lacak rute ke server', 'Trace route to server'),
+    @('Cek hash di VirusTotal', 'Check hash on VirusTotal'),
+    @('Melacak rute ke ', 'Tracing route to '),
+    @('Rute ke ', 'Route to '),
+    @(' hop (klik kanan proses untuk melacak lagi)', ' hops (right-click a process to trace again)'),
+    @(' hop', ' hops'),
+    @('Gagal melacak: ', 'Trace failed: '),
+    @('Pelacakan lain masih berjalan, tunggu sebentar.', 'Another trace is still running, please wait.'),
+    @('Proses ini tidak punya koneksi internet aktif.', 'This process has no active internet connection.'),
+    @('Proses sistem / aplikasi ini tidak boleh dihentikan dari sini.', 'This system process or application cannot be stopped from here.'),
+    @('Hentikan ''', 'Stop '''),
+    @('Data yang belum disimpan bisa hilang.', 'Unsaved data may be lost.'),
+    @('Konfirmasi', 'Confirm'),
+    @('File program tidak ditemukan.', 'Program file not found.'),
+    @('Gagal menghitung hash: ', 'Failed to compute hash: '),
+    @('Path proses tidak terbaca. Coba jalankan sebagai Administrator, atau proses sudah berhenti.', 'Process path cannot be read. Try running as Administrator, or the process has stopped.'),
+    @('Hasil pengumpulan data kosong.', 'Data collection result is empty.'),
+    @('Garis cyan = publik | ungu = lokal | merah = port curiga | partikel hijau = download | oranye = upload | bubble = risiko | proses lokal: ', 'Cyan line = public | purple = local | red = suspicious port | green particle = download | orange = upload | bubble = risk | local processes: '),
+    @('Riwayat bandwidth: DL (cyan) / UL (kuning)', 'Bandwidth history: DL (cyan) / UL (yellow)'),
+    @('Situs yang diakses (nama DNS, 5 menit terakhir):', 'Sites accessed (DNS names, last 5 minutes):'),
+    @('(kosong: hasil mungkin dari cache DNS, browser memakai DoH, atau aplikasi tidak dijalankan sebagai admin)', '(empty: results may come from the DNS cache, the browser uses DoH, or the app was not run as admin)'),
+    @('(termasuk jaringan, perkiraan)', '(including network, estimated)'),
+    @('(TCP, sejak dipantau)', '(TCP, since monitoring started)'),
+    @('(tiap ~', '(every ~'),
+    @(' dtk, perlu dicek)', ' s, needs checking)'),
+    @('(tanda tangan: ', '(signature: '),
+    @('(sering dipakai backdoor)', '(often used as a backdoor)'),
+    @('(induk: ', '(parent: '),
+    @('(tidak ada)', '(none)'),
+    @('(skor ', '(score '),
+    @('(PID ', '(PID '),
+    @('Port listen : ', 'Listening port : '),
+    @('Port yang sedang terbuka (LISTENING) di komputer ini. "Semua antarmuka" bisa dihubungi dari jaringan lain.', 'Ports currently open (LISTENING) on this computer. "All interfaces" can be reached from other networks.'),
+    @('Lokal saja', 'Local only'),
+    @('Lokal', 'Local'),
+    @('publik', 'public'),
+    @('privat', 'private'),
+    @('PERLU DICEK', 'NEEDS CHECK'),
+    @('TINGGI', 'HIGH'),
+    @('SEDANG', 'MEDIUM'),
+    @('AMAN', 'SAFE'),
+    @('Risiko', 'Risk'),
+    @('KONEKSI', 'CONNECTION'),
+    @('Nama host', 'Host name'),
+    @('Nama', 'Name'),
+    @('Alamat', 'Address'),
+    @('Jenis', 'Type'),
+    @('Jangkauan', 'Reach'),
+    @('Catatan', 'Note'),
+    @('Layanan', 'Service'),
+    @('Penerbit', 'Publisher'),
+    @('Dimiliki oleh', 'Owned by'),
+    @('Judul jendela', 'Window title'),
+    @('Memori MB', 'Memory MB'),
+    @('Memori', 'Memory'),
+    @('Mulai : ', 'Started : '),
+    @('Perintah / lokasi', 'Command / location'),
+    @('Sumber', 'Source'),
+    @('Skor', 'Score'),
+    @('Alasan', 'Reason'),
+    @('Argumen : ', 'Arguments : '),
+    @('I/O proses', 'Process I/O'),
+    @('Folder Startup', 'Startup folder'),
+    @('terdaftar untuk berjalan otomatis saat startup', 'registered to run automatically at startup'),
+    @('Baris ', 'Line '),
+    @('Rute', 'Route'),
+    @(' (naik)', ' (asc)'),
+    @(' (turun)', ' (desc)'),
+    @('tidak merespons', 'not responding'),
+    @('tidak ada tanda tangan digital valid', 'no valid digital signature'),
+    @('tanpa tanda tangan digital valid', 'without a valid digital signature'),
+    @('port sering dipakai backdoor', 'port often used by backdoors'),
+    @('nama meniru proses sistem, lokasi tidak wajar', 'name imitates a system process, unusual location'),
+    @('lokasi tidak terbaca', 'location unreadable'),
+    @('lokasi temp/unduhan', 'temp/download location'),
+    @('koneksi ke port ', 'connection to port '),
+    @('koneksi berulang berpola ke ', 'repeated patterned connections to '),
+    @('dijalankan dari aplikasi perkantoran (', 'started from an office application ('),
+    @('berjalan dari folder sementara/unduhan', 'running from a temp/download folder'),
+    @('berbagi file (SMB) terbuka ke jaringan', 'file sharing (SMB) open to the network'),
+    @('argumen perintah mencurigakan', 'suspicious command arguments'),
+    @('argumen mencurigakan', 'suspicious arguments'),
+    @('VNC terbuka ke jaringan', 'VNC open to the network'),
+    @('Remote Desktop terbuka ke jaringan', 'Remote Desktop open to the network'),
+    @('Telnet tanpa enkripsi', 'Telnet without encryption'),
+    @('FTP tanpa enkripsi', 'FTP without encryption'),
+    @('Risiko : ', 'Risk : '),
+    @('Nama : ', 'Name : '),
+    @('PID / PPID : ', 'PID / PPID : '),
+    @('Path : ', 'Path : '),
+    @('User : ', 'User : '),
+    @('Thread : ', 'Thread : '),
+    @('I/O : ', 'I/O : '),
+    @('Memory : ', 'Memory : '),
+    @('Mencurigakan: ', 'Suspicious: '),
+    @('ungu', 'purple'),
+    @('lokal', 'local'),
+    @('merah', 'red'),
+    @('port curiga', 'suspicious port'),
+    @('partikel hijau', 'green particle'),
+    @('oranye', 'orange'),
+    @('risiko', 'risk'),
+    @('Klik kanan ', 'Right-click '),
+    @(' lalu pilih ', ' then choose '),
+    @('proses', 'process'),
+    @('koneksi', 'connection'),
+    @('lokasi', 'location'),
+    @('tidak', 'not')
+)
+$script:I18nSorted = @($script:I18n | Sort-Object -Property @{Expression={ ([string]$_[0]).Length }; Descending=$true})
+
+# Menerjemahkan teks tampilan dari Indonesia ke Inggris; teks lain dibiarkan
+function Tr([string]$s) {
+    if ($script:Lang -ne 'en' -or [string]::IsNullOrEmpty($s)) { return $s }
+    foreach ($p in $script:I18nSorted) { if ($s.Contains([string]$p[0])) { $s = $s.Replace([string]$p[0], [string]$p[1]) } }
+    return $s
+}
+
+# Mengganti teks semua kontrol (kecuali kotak isian) dengan versi bahasa aktif
+function Set-WalkText($c) {
+    if ($null -eq $c) { return }
+    $skip = ($c -is [System.Windows.Forms.ListView]) -or ($c -is [System.Windows.Forms.TextBox]) -or ($c -is [System.Windows.Forms.ComboBox])
+    if (($c -is [System.Windows.Forms.Control]) -and -not $skip -and -not [string]::IsNullOrEmpty($c.Text)) {
+        if (-not $script:Orig.ContainsKey($c)) { $script:Orig[$c] = [string]$c.Text }
+        $c.Text = Tr ([string]$script:Orig[$c])
+    }
+    if ($c -is [System.Windows.Forms.Control]) { foreach ($ch in @($c.Controls)) { Set-WalkText $ch } }
+}
+
+# Menerapkan bahasa aktif ke seluruh antarmuka
+function Apply-Lang {
+    Set-WalkText $form
+    foreach ($tpg in @($tabs.TabPages)) { Set-WalkText $tpg }
+    foreach ($it in @($ctx.Items)) {
+        if (-not $script:Orig.ContainsKey($it)) { $script:Orig[$it] = [string]$it.Text }
+        $it.Text = Tr ([string]$script:Orig[$it])
+    }
+    foreach ($lvx in @($lvAuto, $lvPort, $lvRoute, $lvApp, $lvConn, $lvIp, $lvSus, $lvAll, $lvNic)) { Set-SortArrows $lvx }
+}
+
+function Set-Lang($isEn) {
+    $script:Lang = $(if ($isEn) { 'en' } else { 'id' })
+    try { Set-Content -Path $script:LangFile -Value $script:Lang -Encoding ASCII } catch {}
+    Apply-Lang
+    $script:TabVer = @{}
+    $script:DataVer++
+    $script:LayerDirty = $true
+    if ($script:Loaded) { Update-Stats }
+}
+
 # ---------- Background collector ----------
 function Start-Collect {
     if ($script:Job) { return }
@@ -677,7 +1019,7 @@ function Write-ErrLog($key) {
 function Show-Error($errs) {
     Write-ErrLog ($errs -join ' | ')
     $script:LastErr = 'Error saat mengambil data:' + "`r`n" + ($errs -join "`r`n") + "`r`n`r`nDetail tersimpan di: " + (Join-Path $AppDir 'monitor-error.log')
-    $lblProc.Text = 'Error data: lihat tab Detail'
+    $lblProc.Text = Tr ('Error data: lihat tab Detail')
     Layout-Top
     Update-Detail
 }
@@ -728,6 +1070,7 @@ function Apply-Data($x) {
     $script:EstOk   = [bool]$x['EstOk']
     $script:DnsMap  = $x['Dns']
     $script:Autoruns = @($x['Autoruns'])
+    $script:PortRows = @($x['Ports'])
 
     [void]$script:Hist.Add($x['Rates'])
     if ($script:Hist.Count -gt 120) { $script:Hist.RemoveAt(0) }
@@ -736,6 +1079,7 @@ function Apply-Data($x) {
     Update-Nodes
     $script:LayerDirty = $true
     $script:DataVer++
+    $script:Loaded = $true
     Update-Stats
     Update-Tab
 }
@@ -765,14 +1109,15 @@ function Update-Rdns($ips) {
 function Update-Nodes {
     $all = @($script:Procs)
     if ($script:Filter -eq 'Jaringan') {
-        $sel = @($all | Where-Object { $_.Conns.Count -gt 0 })
+        $sel = @($all | Where-Object { $_.Conns.Count -gt 0 -or $_.WbSession })
     } elseif ($script:Filter -eq 'Mencurigakan') {
         $sel = @($all | Where-Object { $_.Score -ge 2 })
     } else {
-        $sel = @($all | Where-Object { $_.Conns.Count -gt 0 -or $_.Score -ge 2 })
+        $sel = @($all | Where-Object { $_.Conns.Count -gt 0 -or $_.Score -ge 2 -or $_.WbSession })
     }
-    $sorted = @($sel | Sort-Object -Property @{Expression={ [double]$_.Conns.Count * 1000000 + $_.IoBps }; Descending=$true})
-    if ($sorted.Count -gt 12) { $sorted = @($sorted[0..11]) }
+    # Proses mencurigakan (skor >= 2) diutamakan supaya tidak terpotong oleh batas 12 node
+    $sorted = @($sel | Sort-Object -Property @{Expression={ $(if ($_.Score -ge 2) { 1000000000.0 } else { 0.0 }) + $(if ($_.WbSession) { 500000000.0 } else { 0.0 }) + [double]$_.Conns.Count * 1000000 + $_.IoBps }; Descending=$true})
+    if ($sorted.Count -gt 20) { $sorted = @($sorted[0..19]) }
     $script:Nodes = $sorted
     $script:Tone = @{}
     foreach ($nd in $sorted) { $script:Tone[$nd.Pid] = Get-Tone $nd }
@@ -782,6 +1127,23 @@ function Update-Nodes {
         foreach ($c in $nd.Conns) { $dl += [double]$c.Dl; $ul += [double]$c.Ul }
         $script:Flow[$nd.Pid] = @($dl, $ul)
     }
+    # Status aktivitas per proses: rata-rata bergerak agar lonjakan sesaat tidak mengacak urutan
+    if (-not $script:ActState) { $script:ActState = @{} }
+    $nowS = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    foreach ($nd in $all) {
+        $tot = 0.0
+        foreach ($c in @($nd.Conns)) { $tot += [double]$c.Dl + [double]$c.Ul }
+        if (-not $script:ActState.ContainsKey($nd.Pid)) { $script:ActState[$nd.Pid] = @{ Ema = 0.0; LastAct = ($nowS - 9999); Freq = 0.0; Slow = 0.0; ActStart = 0.0 } }
+        $st = $script:ActState[$nd.Pid]
+        $wasAct = ([long]$st.LastAct -gt ($nowS - 120))
+        $st.Ema = $st.Ema * 0.7 + $tot * 0.3
+        $st.Slow = $st.Slow * 0.9 + $tot * 0.1
+        $st.Freq = $st.Freq * 0.97
+        if ($st.Ema -ge 256) { if (-not $wasAct) { $st.ActStart = $nowS }; $st.LastAct = $nowS; $st.Freq = $st.Freq + 1.0 }
+    }
+    $livePids = @{}
+    foreach ($nd in $all) { $livePids[$nd.Pid] = $true }
+    foreach ($k in @($script:ActState.Keys)) { if (-not $livePids.ContainsKey($k)) { [void]$script:ActState.Remove($k) } }
     $lc = 0
     foreach ($p in $all) { if ($p.Conns.Count -eq 0) { $lc++ } }
     $script:LocalCount = $lc
@@ -852,6 +1214,7 @@ function Update-Detail {
         }
         $txt = Get-DetailText $sp
     }
+    $txt = Tr $txt
     if ($txtDetail.Text -ne $txt) {
         # Simpan posisi scroll dan seleksi, lalu kembalikan setelah teks diganti (agar tidak loncat ke atas)
         $firstLine = [Win32.DetailMsg]::SendMessage($txtDetail.Handle, 0xCE, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32()
@@ -893,7 +1256,7 @@ function Export-Report {
         }
     }
     $out2 | Export-Csv -Path $f2 -NoTypeInformation -Encoding UTF8
-    [void][System.Windows.Forms.MessageBox]::Show(('Laporan disimpan:' + "`n" + $f1 + "`n" + $f2), 'Ekspor')
+    [void][System.Windows.Forms.MessageBox]::Show(((Tr 'Laporan disimpan:') + "`n" + $f1 + "`n" + $f2), 'Ekspor')
 }
 
 # ---------- Pelacakan rute (on-demand, di runspace terpisah) ----------
@@ -906,8 +1269,8 @@ function Show-Route([string]$ip, $hops) {
     $lvRoute.BeginUpdate()
     $lvRoute.Items.Clear()
     if ($hops.Count -gt 0 -and ([string]$hops[0]).StartsWith('ERR:')) {
-        $lblRoute.Text = 'Gagal melacak: ' + ([string]$hops[0]).Substring(4)
-        $lvRoute.EndUpdate()
+        $lblRoute.Text = Tr ('Gagal melacak: ' + ([string]$hops[0]).Substring(4))
+        $lvRoute.EndUpdate(); Sort-List $lvRoute
         return
     }
     $no = 0
@@ -917,14 +1280,14 @@ function Show-Route([string]$ip, $hops) {
         if (-not $hip -or $hip -eq '0.0.0.0') { Add-Item $lvRoute @($no, '*', '-', 'tidak merespons') $null $null; continue }
         Add-Item $lvRoute @($no, $hip, [string]$script:RdnsCache[$hip], (Get-KindUi $hip)) $null $null
     }
-    $lblRoute.Text = 'Rute ke ' + $ip + ': ' + $hops.Count + ' hop (klik kanan proses untuk melacak lagi)'
-    $lvRoute.EndUpdate()
+    $lblRoute.Text = Tr ('Rute ke ' + $ip + ': ' + $hops.Count + ' hop (klik kanan proses untuk melacak lagi)')
+    $lvRoute.EndUpdate(); Sort-List $lvRoute
     Update-Rdns @($hops | Where-Object { $_ -and $_ -ne '0.0.0.0' -and -not ([string]$_).StartsWith('ERR:') })
 }
 
 function Start-Trace([string]$ip, [string]$label) {
     if ($script:TrJob) {
-        [void][System.Windows.Forms.MessageBox]::Show('Pelacakan lain masih berjalan, tunggu sebentar.', 'Rute')
+        [void][System.Windows.Forms.MessageBox]::Show((Tr 'Pelacakan lain masih berjalan, tunggu sebentar.'), 'Rute')
         return
     }
     $script:TrIp = $ip
@@ -932,7 +1295,7 @@ function Start-Trace([string]$ip, [string]$label) {
         Show-Route $ip $script:TrCache[$ip].Hops
         return
     }
-    $lblRoute.Text = 'Melacak rute ke ' + $ip + ' (' + $label + ') ...'
+    $lblRoute.Text = Tr ('Melacak rute ke ' + $ip + ' (' + $label + ') ...')
     $lvRoute.Items.Clear()
     $p = [System.Management.Automation.PowerShell]::Create()
     $p.Runspace = $script:TrRs
@@ -960,6 +1323,13 @@ function Poll-Trace {
 
 # ---------- Daftar ----------
 function Add-Item($lv, $cols, $tag, $fore) {
+    $cols = @($cols | ForEach-Object { Tr ([string]$_) })
+    $q = [string]$script:SearchText[$lv]
+    if ($q -ne '') {
+        $hit = $false
+        foreach ($cv in $cols) { if (([string]$cv).IndexOf($q, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $hit = $true; break } }
+        if (-not $hit) { return }
+    }
     $it = New-Object System.Windows.Forms.ListViewItem -ArgumentList ([string]$cols[0])
     for ($i = 1; $i -lt $cols.Count; $i++) { [void]$it.SubItems.Add([string]$cols[$i]) }
     $it.Tag = $tag
@@ -969,26 +1339,65 @@ function Add-Item($lv, $cols, $tag, $fore) {
 
 function Update-Stats {
     $netProcs = @($script:Procs | Where-Object { $_.Conns.Count -gt 0 }).Count
-    $lblProc.Text = 'Proses: ' + $script:Procs.Count
-    $lblNet.Text  = 'Internet: ' + $netProcs + ' proses / ' + $script:NetRows.Count + ' koneksi / ' + $script:IpRows.Count + ' IP'
-    $lblRate.Text = 'DL ' + (Format-Rate $script:NetDown) + '   UL ' + (Format-Rate $script:NetUp)
-    $lblSusp.Text = 'Mencurigakan: ' + $script:Suspect.Count
+    $lblProc.Text = Tr ('Proses: ' + $script:Procs.Count)
+    $lblNet.Text  = Tr ('Internet: ' + $netProcs + ' proses / ' + $script:NetRows.Count + ' koneksi / ' + $script:IpRows.Count + ' IP')
+    $lblRate.Text = Tr ('DL ' + (Format-Rate $script:NetDown) + '   UL ' + (Format-Rate $script:NetUp))
+    $lblSusp.Text = Tr ('Mencurigakan: ' + $script:Suspect.Count)
     if ($script:Suspect.Count -gt 0) { $lblSusp.ForeColor = (Get-Col 255 255 90 100) } else { $lblSusp.ForeColor = (Get-Col 255 70 220 150) }
-    $lblUpd.Text  = 'Update ' + (Get-Date).ToString('HH:mm:ss')
+    $lblUpd.Text  = Tr ('Update ' + (Get-Date).ToString('HH:mm:ss'))
     $script:NetAct = Get-Activity $script:NetDown $script:NetUp
     Layout-Top
     $pnlTop.Invalidate()
-    $lblTotal.Text = 'Total bandwidth semua adapter (kecuali loopback/tunnel)   DL: ' + (Format-Rate $script:NetDown) + '    UL: ' + (Format-Rate $script:NetUp)
+    $lblTotal.Text = Tr ('Total bandwidth semua adapter (kecuali loopback/tunnel)   DL: ' + (Format-Rate $script:NetDown) + '    UL: ' + (Format-Rate $script:NetUp))
     Update-Detail
 }
 
-# Hanya tab yang terbuka dan memang sudah basi yang dibangun ulang
+function Get-TabLv($cur) {
+    if ($cur -eq $tpAuto) { return $lvAuto }
+    if ($cur -eq $tpPort) { return $lvPort }
+    if ($cur -eq $tpApp)  { return $lvApp }
+    if ($cur -eq $tpConn) { return $lvConn }
+    if ($cur -eq $tpIp)   { return $lvIp }
+    if ($cur -eq $tpSus)  { return $lvSus }
+    if ($cur -eq $tpAll)  { return $lvAll }
+    if ($cur -eq $tpNic)  { return $lvNic }
+    return $null
+}
+
+# Simpan baris paling atas dan baris yang dipilih, dikenali dari Tag + teks
+function Get-LvState($lv) {
+    $sel = @()
+    foreach ($it in $lv.SelectedItems) { $sel += ([string]$it.Tag + '|' + [string]$it.Text) }
+    $top = $null
+    if ($lv.Items.Count -gt 0 -and $lv.TopItem) { $top = ([string]$lv.TopItem.Tag + '|' + [string]$lv.TopItem.Text) }
+    return @{ Top = $top; Sel = $sel }
+}
+
+function Set-LvState($lv, $st) {
+    if (-not $st -or $lv.Items.Count -eq 0) { return }
+    $topItem = $null
+    foreach ($it in $lv.Items) {
+        $k = ([string]$it.Tag + '|' + [string]$it.Text)
+        if ($st.Top -and $k -eq $st.Top) { $topItem = $it }
+        if ($st.Sel.Count -gt 0 -and ($st.Sel -contains $k)) { $it.Selected = $true }
+    }
+    if ($topItem) { $lv.TopItem = $topItem }
+}
+
+# Daftar dibangun ulang tiap ada data baru; posisi scroll dan pilihan dikembalikan agar tidak loncat ke atas
 function Update-Tab {
     $cur = $tabs.SelectedTab
     $key = [string]$cur.Text
     if ($script:TabVer.ContainsKey($key) -and $script:TabVer[$key] -eq $script:DataVer) { return }
     $script:TabVer[$key] = $script:DataVer
+    $lvCur = Get-TabLv $cur
+    $st = $null
+    if ($lvCur) { $st = Get-LvState $lvCur }
+    Build-TabContent $cur
+    if ($lvCur) { Set-LvState $lvCur $st }
+}
 
+function Build-TabContent($cur) {
     if ($cur -eq $tpAuto) {
         $lvAuto.BeginUpdate(); $lvAuto.Items.Clear()
         foreach ($a in @($script:Autoruns | Sort-Object -Property Level -Descending)) {
@@ -997,7 +1406,19 @@ function Update-Tab {
             if ($a.Level -eq 2) { $stt = 'TINGGI'; $col = Get-Col 255 255 80 95 }
             Add-Item $lvAuto @($a.Source, $a.Name, $a.Command, $stt, $a.Note) $null $col
         }
-        $lvAuto.EndUpdate()
+        $lvAuto.EndUpdate(); Sort-List $lvAuto
+        return
+    }
+    if ($cur -eq $tpPort) {
+        $lvPort.BeginUpdate(); $lvPort.Items.Clear()
+        $sortedPorts = @($script:PortRows | Sort-Object -Property @{Expression={$_.Level}; Descending=$true}, @{Expression={$_.LPort}; Descending=$false})
+        foreach ($r in $sortedPorts) {
+            $stt = 'AMAN'; $col = Get-Col 255 120 255 160
+            if ($r.Level -eq 1) { $stt = 'PERLU DICEK'; $col = Get-Col 255 255 190 60 }
+            if ($r.Level -eq 2) { $stt = 'TINGGI'; $col = Get-Col 255 255 80 95 }
+            Add-Item $lvPort @($stt, $r.Proto, $r.LAddr, [string]$r.LPort, [string]$r.Pid, $r.Name, $r.Owner, $r.Svc, $r.Pub, $r.Reach, $r.Note, $r.Path) $r.Pid $col
+        }
+        $lvPort.EndUpdate(); Sort-List $lvPort
         return
     }
     if ($cur -eq $tpApp) {
@@ -1005,7 +1426,7 @@ function Update-Tab {
         foreach ($p in @($script:Procs | Where-Object { $_.Title -ne '' } | Sort-Object -Property Name)) {
             Add-Item $lvApp @($p.Name, $p.Title, [string]$p.Pid, [string]$p.MemMB, [string]$p.Cpu, (Format-Rate $p.IoBps), (Get-RiskLabel $p.Score)) $p.Pid (Get-ScoreColor $p.Score)
         }
-        $lvApp.EndUpdate()
+        $lvApp.EndUpdate(); Sort-List $lvApp
     } elseif ($cur -eq $tpConn) {
         $lvConn.BeginUpdate(); $lvConn.Items.Clear()
         foreach ($r in $script:NetRows) {
@@ -1014,7 +1435,7 @@ function Update-Tab {
             if ($p) { $nm = $p.Name; $sc = $p.Score; $io = $p.IoBps }
             Add-Item $lvConn @($nm, [string]$r.Pid, $r.Proto, ($r.LAddr + ':' + $r.LPort), ($r.RAddr + ':' + $r.RPort), [string]$script:RdnsCache[$r.RAddr], $r.State, $r.Kind, (Format-Rate $io), (Get-RiskLabel $sc)) $r.Pid (Get-ScoreColor $sc)
         }
-        $lvConn.EndUpdate()
+        $lvConn.EndUpdate(); Sort-List $lvConn
     } elseif ($cur -eq $tpIp) {
         $lvIp.BeginUpdate(); $lvIp.Items.Clear()
         foreach ($e in $script:IpRows) {
@@ -1022,25 +1443,25 @@ function Update-Tab {
             if ($e.Kind -eq 'publik') { $tagColor = Get-Col 255 120 200 255 }
             Add-Item $lvIp @($e.IP, [string]$script:RdnsCache[$e.IP], $e.Kind, [string]$e.N, $e.Ports, $e.Procs, $e.States) $e.IP $tagColor
         }
-        $lvIp.EndUpdate()
+        $lvIp.EndUpdate(); Sort-List $lvIp
     } elseif ($cur -eq $tpSus) {
         $lvSus.BeginUpdate(); $lvSus.Items.Clear()
         foreach ($p in @($script:Procs | Where-Object { $_.Score -ge 2 } | Sort-Object -Property Score -Descending)) {
             Add-Item $lvSus @($p.Name, [string]$p.Pid, (Get-RiskLabel $p.Score), [string]$p.Score, (($p.Why) -join '; '), $p.Path) $p.Pid (Get-ScoreColor $p.Score)
         }
-        $lvSus.EndUpdate()
+        $lvSus.EndUpdate(); Sort-List $lvSus
     } elseif ($cur -eq $tpAll) {
         $lvAll.BeginUpdate(); $lvAll.Items.Clear()
         foreach ($p in @($script:Procs | Sort-Object -Property MemMB -Descending)) {
             Add-Item $lvAll @($p.Name, [string]$p.Pid, [string]$p.PPid, $p.User, [string]$p.MemMB, [string]$p.Cpu, (Format-Rate $p.IoBps), [string]$p.Threads, [string]$p.Conns.Count, [string]$p.Listen, (Get-RiskLabel $p.Score), $p.Path) $p.Pid (Get-ScoreColor $p.Score)
         }
-        $lvAll.EndUpdate()
+        $lvAll.EndUpdate(); Sort-List $lvAll
     } elseif ($cur -eq $tpNic) {
         $lvNic.BeginUpdate(); $lvNic.Items.Clear()
         foreach ($a in $script:Adapters) {
             Add-Item $lvNic @($a.Nama, $a.IP, $a.Gateway, $a.DNS, $a.MAC, $a.DHCP) $null $null
         }
-        $lvNic.EndUpdate()
+        $lvNic.EndUpdate(); Sort-List $lvNic
     }
 }
 
@@ -1073,7 +1494,7 @@ function Render-Layer([int]$W, [int]$H) {
     for ($gy = 0; $gy -lt $H; $gy += 40) { $g.DrawLine($gp, 0, $gy, $W, $gy) }
 
     $legend = 'Garis cyan = publik  |  ungu = lokal  |  merah = port curiga  |  partikel hijau = download  |  oranye = upload  |  bubble = risiko  |  proses lokal: ' + $script:LocalCount
-    $g.DrawString($legend, $fontS, $brDim, 12, 6)
+    $g.DrawString((Tr $legend), $fontS, $brDim, 12, 6)
 
     $cLocal = Get-Brush 150 80 110 150
     $cRed   = Get-Brush 230 255 80 90
@@ -1093,7 +1514,7 @@ function Render-Layer([int]$W, [int]$H) {
         if ($script:Filter -eq $cnames[$ci]) { $cf = Get-Brush 255 0 120 150 } else { $cf = Get-Brush 255 26 32 46 }
         $g.FillRectangle($cf, $cx, 26, 92, 22)
         $g.DrawRectangle((Get-Pen 255 0 210 255 1), $cx, 26, 92, 22)
-        $g.DrawString($cnames[$ci], $fontS, $brWhite, ($cx + 10), 30)
+        $g.DrawString((Tr $cnames[$ci]), $fontS, $brWhite, ($cx + 10), 30)
         $chipList += New-Object PSObject -Property @{ Name = $cnames[$ci]; X = $cx; Y = 26; W = 92; H = 22 }
     }
     # Tombol zoom: -, persen saat ini (klik untuk reset), +
@@ -1106,14 +1527,14 @@ function Render-Layer([int]$W, [int]$H) {
     foreach ($zc in $zoomChips) {
         $g.FillRectangle((Get-Brush 255 26 32 46), $zc[2], 26, $zc[3], 22)
         $g.DrawRectangle((Get-Pen 255 0 210 255 1), $zc[2], 26, $zc[3], 22)
-        $g.DrawString($zc[1], $fontS, $brWhite, ($zc[2] + 8), 30)
+        $g.DrawString((Tr $zc[1]), $fontS, $brWhite, ($zc[2] + 8), 30)
         $chipList += New-Object PSObject -Property @{ Name = $zc[0]; X = $zc[2]; Y = 26; W = $zc[3]; H = 22 }
     }
     $script:Chips = $chipList
 
     $sx = $W - 330; $sy = 34; $sw = 318; $sh = 52
     $g.DrawRectangle((Get-Pen 60 120 160 220 1), $sx, $sy, $sw, $sh)
-    $g.DrawString('Riwayat bandwidth: DL (cyan) / UL (kuning)', $fontS, $brDim, $sx, ($sy - 16))
+    $g.DrawString((Tr 'Riwayat bandwidth: DL (cyan) / UL (kuning)'), $fontS, $brDim, $sx, ($sy - 16))
     $hist = @($script:Hist)
     $hmax = 1.0
     foreach ($hv in $hist) {
@@ -1130,6 +1551,25 @@ function Render-Layer([int]$W, [int]$H) {
     $script:LayerDirty = $false
 }
 
+# Animasi memuat di tengah kanvas, tampil sampai data pertama datang atau terjadi error
+function Draw-CenterText($g, [string]$text, $font, $brush, [single]$cx, [single]$y) {
+    $text = Tr $text
+    $sz = $g.MeasureString($text, $font)
+    $g.DrawString($text, $font, $brush, ($cx - $sz.Width / 2), $y)
+}
+
+function Draw-Loading($g, [int]$CW, [int]$CH) {
+    $g.SmoothingMode = 'AntiAlias'
+    $cx = [single]($CW * 0.5); $cy = [single]($CH * 0.5)
+    $ang = [single](($script:Frame * 9) % 360)
+    $g.DrawArc((Get-Pen 255 0 210 255 3), ($cx - 26), ($cy - 26), [single]52, [single]52, $ang, [single]270)
+    $g.DrawArc((Get-Pen 90 0 210 255 2), ($cx - 36), ($cy - 36), [single]72, [single]72, [single](360 - $ang), [single]120)
+    $dots = '.' * ((([int][math]::Floor($script:Frame / 12)) % 3) + 1)
+    $msg = (Tr 'Mengumpulkan data pertama') + $dots
+    $sz = $g.MeasureString($msg, $fontM)
+    $g.DrawString($msg, $fontM, (Get-Brush 255 150 240 255), ($cx - $sz.Width / 2), ($cy + 44))
+}
+
 function Draw-Canvas($g, [int]$CW, [int]$CH) {
     if ($script:LayerDirty -or $script:LayerW -ne $CW -or $script:LayerH -ne $CH) { Render-Layer $CW $CH }
     $g.DrawImageUnscaled($script:Layer, 0, 0)
@@ -1138,43 +1578,186 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
     $g.ScaleTransform([single]$script:Zoom, [single]$script:Zoom)
 
     $hx = [int]($CW * 0.86); $hy = [int]($CH * 0.5)
-    $amp = [math]::Min(8, [math]::Log10(1 + $script:NetDown / 1KB) * 2.5)
-    $pulse = [math]::Sin($script:Frame * 0.08) * (2 + $amp)
-    for ($k = 6; $k -ge 1; $k--) {
-        $rr = [single](40 + $k * 8 + $pulse)
-        $g.FillEllipse((Get-Brush (12 * (7 - $k)) 0 200 255), $hx - $rr, $hy - $rr, 2 * $rr, 2 * $rr)
+    if ($null -eq $script:DispDl) { $script:DispDl = [double]$script:NetDown; $script:DispUl = [double]$script:NetUp }
+    $script:DispDl = $script:DispDl + ([double]$script:NetDown - $script:DispDl) * 0.22
+    $script:DispUl = $script:DispUl + ([double]$script:NetUp - $script:DispUl) * 0.22
+    # Energi download (0-1) mengikuti besarnya download; upload hanya kuat jika download juga besar
+    $dlE = [math]::Min(1.0, [math]::Log10(1 + $script:DispDl / 1KB) / 3.0)
+    $ulE = [math]::Min(1.0, [math]::Log10(1 + $script:DispUl / 1KB) / 3.0)
+    $ulGate = [math]::Min(1.0, [math]::Log10(1 + $script:DispDl / 1KB) / 2.0)
+    $ulEnergy = $ulE * $ulGate
+    $pulse = [math]::Sin($script:Frame * (0.05 + 0.25 * $dlE)) * (2 + 6 * $dlE)
+    $fr = $script:Frame
+    if ($null -eq $script:ShareDl) { $script:ShareDl = 0.5 }
+    if (-not $script:PenArcDl) {
+        $script:PenArcDl = New-Object System.Drawing.Pen -ArgumentList @((Get-Col 255 110 255 160), [single]6)
+        $script:PenArcDl.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $script:PenArcDl.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $script:PenArcUl = New-Object System.Drawing.Pen -ArgumentList @((Get-Col 255 255 190 60), [single]6)
+        $script:PenArcUl.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $script:PenArcUl.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+        $script:PenTrack = New-Object System.Drawing.Pen -ArgumentList @((Get-Col 255 30 42 60), [single]6)
     }
-    $g.FillEllipse((Get-Brush 255 14 50 80), $hx - 40, $hy - 40, 80, 80)
-    $g.DrawEllipse((Get-Pen 255 0 210 255 2), $hx - 40, $hy - 40, 80, 80)
+    # Cahaya lembut berlapis
+    for ($k = 7; $k -ge 1; $k--) {
+        $rr = [single](40 + $k * 6 + $pulse)
+        $g.FillEllipse((Get-Brush ([int](9 * (8 - $k))) 0 200 255), $hx - $rr, $hy - $rr, 2 * $rr, 2 * $rr)
+    }
+    # Radar sweep: irisan tipis yang berputar
+    $sweepA = [single](($fr * 4) % 360)
+    $g.FillPie((Get-Brush 26 0 210 255), [single]($hx - 92), [single]($hy - 92), [single]184, [single]184, $sweepA, [single]40)
+    $sa = $sweepA * [math]::PI / 180
+    $g.DrawLine((Get-Pen 170 0 210 255 1), [single]$hx, [single]$hy, [single]($hx + [math]::Cos($sa) * 92), [single]($hy + [math]::Sin($sa) * 92))
+    # Cincin denyut yang memancar keluar, lebih cepat saat trafik tinggi
+    $spd = 0.01 + 0.09 * $dlE
+    for ($i = 0; $i -lt 3; $i++) {
+        $f = (($fr * $spd) + $i / 3.0) % 1
+        $r3 = [single](42 + $f * 50)
+        $g.DrawEllipse((Get-Pen ([int]((150 + 80 * $dlE) * (1 - $f))) 0 210 255 1), [single]($hx - $r3), [single]($hy - $r3), [single](2 * $r3), [single](2 * $r3))
+    }
+    # Tick yang berputar pelan di sekeliling hub
+    $rot = $fr * 0.8
+    for ($t = 0; $t -lt 48; $t++) {
+        $a = ($t * 7.5 + $rot) * [math]::PI / 180
+        $len = 64
+        if ($t % 4 -eq 0) { $len = 68 }
+        $g.DrawLine((Get-Pen 80 120 200 230 1), [single]($hx + [math]::Cos($a) * 62), [single]($hy + [math]::Sin($a) * 62), [single]($hx + [math]::Cos($a) * $len), [single]($hy + [math]::Sin($a) * $len))
+    }
+    # Gauge download (hijau) dan upload (oranye), mengikuti proporsi trafik dan bergerak halus
+    $tot = [double]$script:DispDl + [double]$script:DispUl
+    $tgt = 0.5
+    if ($tot -gt 0) { $tgt = [double]$script:DispDl / $tot }
+    $script:ShareDl = $script:ShareDl + ($tgt - $script:ShareDl) * 0.25
+    $sw = [single]([math]::Max(0.5, [math]::Min(359.5, $script:ShareDl * 360)))
+    $g.DrawEllipse($script:PenTrack, [single]($hx - 50), [single]($hy - 50), [single]100, [single]100)
+    $g.DrawEllipse($script:PenTrack, [single]($hx - 58), [single]($hy - 58), [single]116, [single]116)
+    $gaDl = [int]([math]::Floor(130 * $dlE / 10) * 10)
+    if ($gaDl -gt 0) { $g.DrawArc((Get-Pen $gaDl 110 255 160 12), [single]($hx - 50), [single]($hy - 50), [single]100, [single]100, [single]-90, $sw) }
+    $gaUl = [int]([math]::Floor(130 * $ulEnergy / 10) * 10)
+    if ($gaUl -gt 0) { $g.DrawArc((Get-Pen $gaUl 255 190 60 12), [single]($hx - 58), [single]($hy - 58), [single]116, [single]116, [single]-90, [single]([math]::Max(0.5, 360 - $sw))) }
+    $g.DrawArc($script:PenArcDl, [single]($hx - 50), [single]($hy - 50), [single]100, [single]100, [single]-90, $sw)
+    $g.DrawArc($script:PenArcUl, [single]($hx - 58), [single]($hy - 58), [single]116, [single]116, [single]-90, [single]([math]::Max(0.5, 360 - $sw)))
+    $g.FillEllipse((Get-Brush 255 14 50 80), $hx - 43, $hy - 43, 86, 86)
+    $g.DrawEllipse((Get-Pen 255 0 210 255 2), $hx - 43, $hy - 43, 86, 86)
     $netAct = Get-Activity $script:NetDown $script:NetUp
-    $g.DrawString('INTERNET', $fontM, (Get-Brush 255 150 240 255), ($hx - 36), ($hy - 26))
-    $g.DrawString($netAct, $fontS, (Get-ActBrush $netAct), ($hx - 36), ($hy - 10))
-    $g.DrawString(('DL ' + (Format-Rate $script:NetDown)), $fontS, (Get-Brush 255 150 240 255), ($hx - 36), ($hy + 4))
-    $g.DrawString(('UL ' + (Format-Rate $script:NetUp)), $fontS, (Get-Brush 255 150 240 255), ($hx - 36), ($hy + 18))
+    Draw-CenterText $g 'INTERNET' $fontM (Get-Brush 255 150 240 255) $hx ($hy - 29)
+    Draw-CenterText $g $netAct $fontS (Get-ActBrush $netAct) $hx ($hy - 13)
+    Draw-CenterText $g ('DL ' + (Format-Rate $script:NetDown)) $fontS (Get-Brush 255 150 240 255) $hx ($hy + 1)
+    Draw-CenterText $g ('UL ' + (Format-Rate $script:NetUp)) $fontS (Get-Brush 255 150 240 255) $hx ($hy + 15)
 
     $nodes = @($script:Nodes)
+    $lblQueue = New-Object System.Collections.ArrayList
     $n = $nodes.Count
     $cols = 2
     if ($n -gt 6) { $cols = 3 }
     $rowsN = [math]::Max(1, [math]::Ceiling($n / $cols))
     $top = 96; $bottom = $CH - 36
 
+    # Node yang baru aktif maju ke depan dan ditahan; mundur hanya setelah 2 menit tanpa aktivitas
+    $nowS2 = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    # Node hanya bergerak saat jaringan sedang ada trafik; kalau tidak, posisi dipertahankan
+    $netBusy = (([double]$script:DispDl + [double]$script:DispUl) -gt 512)
+    $lerpK = 0.0
+    if ($netBusy) { $lerpK = 0.03 }
+    $graceS = 120
+    $order = @($nodes | Sort-Object -Property `
+        @{Expression={ $st = $script:ActState[$_.Pid]; if ($st -and (($nowS2 - [long]$st.LastAct) -lt $graceS)) { 1 } else { 0 } }; Descending=$true}, `
+        @{Expression={ $st = $script:ActState[$_.Pid]; if (-not $st) { 0.0 } elseif (($nowS2 - [long]$st.LastAct) -lt $graceS) { [double]$st.ActStart } else { [double]$st.LastAct } }; Descending=$true})
+    $rankOf = @{}
+    for ($j = 0; $j -lt $order.Count; $j++) { $rankOf[[int]$order[$j].Pid] = $j }
+    # Tiap kolom berisi beberapa node; kolom makin jauh dari bola untuk node yang makin idle
+    $rowsPer = [math]::Max(1, [math]::Min(3, [math]::Floor(($bottom - $top) / 110)))
+    $colsN = [math]::Max(1, [math]::Ceiling($n / $rowsPer))
+    # Jarak antarkolom tetap cukup lebar supaya label tidak saling menimpa; kanvas bisa digeser jika melebar
+    $colStep = 150
+    # Node aktif dihitung dulu: mereka disusun melingkar di sekitar bola internet
+    $activeN = 0
+    foreach ($nd in $nodes) {
+        $st = $script:ActState[$nd.Pid]
+        if ($st -and (($nowS2 - [long]$st.LastAct) -lt $graceS)) { $activeN++ }
+    }
+    # Tinggi lingkaran menyesuaikan ruang kanvas yang tersedia
+    $rv = [math]::Min(($hy - $top - 30), ($bottom - $hy - 30))
+    $ringRy = [math]::Max(120.0, [math]::Min(200.0, $rv + 90))
+    # Posisi bintang tetap: node aktif menempati slot sejak mulai aktif dan ditahan selama ada aktivitas
+    if (-not $script:StarSlot) { $script:StarSlot = @{} }
+    $activeIds = @{}
+    foreach ($nd in $order) {
+        $stB = $script:ActState[$nd.Pid]
+        if ($stB -and (($nowS2 - [long]$stB.LastAct) -lt $graceS)) { $activeIds[[int]$nd.Pid] = $true }
+    }
+    foreach ($k in @($script:StarSlot.Keys)) { if (-not $activeIds.ContainsKey([int]$k)) { [void]$script:StarSlot.Remove($k) } }
+    $usedStar = @{}
+    foreach ($k in @($script:StarSlot.Keys)) { $usedStar[[int]$script:StarSlot[$k]] = $true }
+    # Node aktif yang paling lama aktif dapat slot paling depan (dekat bola); yang baru masuk mengisi slot berikutnya
+    $activeOrd = @($order | Where-Object { $activeIds.ContainsKey([int]$_.Pid) } | Sort-Object -Property @{Expression={ [double]$script:ActState[$_.Pid].ActStart }; Descending=$false})
+    foreach ($nd in $activeOrd) {
+        $pidS = [int]$nd.Pid
+        if ($activeIds.ContainsKey($pidS) -and -not $script:StarSlot.ContainsKey($pidS)) {
+            $f = 0
+            while ($usedStar.ContainsKey($f)) { $f++ }
+            $script:StarSlot[$pidS] = $f
+            $usedStar[$f] = $true
+        }
+    }
+    # Slot idle: kisi dipadatkan ulang hanya saat ada node yang masuk/keluar status idle (bukan tiap detik),
+    # sehingga node idle diam di posisinya dan tidak tersebar jauh karena slot kosong yang tertinggal
+    $idleList = @()
+    foreach ($nd in $order) {
+        $stA = $script:ActState[$nd.Pid]
+        $isAct = ($stA -and (($nowS2 - [long]$stA.LastAct) -lt $graceS))
+        if (-not $isAct) { $idleList += [int]$nd.Pid }
+    }
+    $idleKey = ($idleList -join ',')
+    if ($idleKey -ne [string]$script:IdleKey) {
+        $script:IdleKey = $idleKey
+        $script:IdleSlot = @{}
+        for ($q = 0; $q -lt $idleList.Count; $q++) { $script:IdleSlot[$idleList[$q]] = $q }
+    }
     for ($i = 0; $i -lt $n; $i++) {
         $nd = $nodes[$i]
-        $ccol = $i % $cols
-        $crow = [math]::Floor($i / $cols)
-        $tx = $CW * (0.12 + $ccol * 0.22)
-        $ty = $top + ($crow + 0.5) * (($bottom - $top) / $rowsN)
+        $rk = [int]$rankOf[[int]$nd.Pid]
+        $isNew = $false
         if (-not $script:Pos.ContainsKey($nd.Pid)) {
-            $script:Pos[$nd.Pid] = New-Object PSObject -Property @{ X = [double]$hx; Y = [double]$hy; Ph = (Get-Random -Maximum 1.0); Manual = $false }
+            $script:Pos[$nd.Pid] = New-Object PSObject -Property @{ X = 0.0; Y = 0.0; Ph = (Get-Random -Maximum 1.0); Manual = $false; Slot = $null }
+            $isNew = $true
         }
         $ps = $script:Pos[$nd.Pid]
-        # Bubble yang diseret manual tidak ditarik kembali ke susunan otomatis
-        if (-not $ps.Manual) {
-            $ps.X = $ps.X + ($tx - $ps.X) * 0.12
-            $ps.Y = $ps.Y + ($ty - $ps.Y) * 0.12
+        $flP = $script:Flow[$nd.Pid]
+        $totP = 0.0
+        if ($flP) { $totP = [double]$flP[0] + [double]$flP[1] }
+        # Node aktif melingkar: rank 0 di atas, berikutnya berputar ke kiri; node idle di kisi sebelah kiri
+        # Pola posisi dari pengaturan pengguna: selisih (x, y) dari pusat bola
+        $offAX = @(-23, -60, -37, -68, -102, -89)
+        $offAY = @(-52, -10, 38, -55, -13, 35)
+        $offIX = @(-193, -190, -152, -234, -278, -236, -150, -283)
+        $offIY = @(-58, 26, -58, 26, -58, -58, 26, 26)
+        if ($script:StarSlot.ContainsKey([int]$nd.Pid)) {
+            $sI = [int]$script:StarSlot[[int]$nd.Pid]
+            if ($sI -lt 6) { $tx = $hx + $offAX[$sI] * 2.6 - 110; $ty = $hy + $offAY[$sI] * 1.3 }
+            else { $tx = $hx - 110 - 110 * 2.6 - ($sI - 6) * 80; $ty = $hy }
+            $ty = [math]::Max($top + 30, [math]::Min($bottom - 30, $ty))
+        } else {
+            $iI = [int]$script:IdleSlot[[int]$nd.Pid]
+            if ($iI -lt 8) { $tx = $hx + $offIX[$iI] * 2.8; $ty = $hy + $offIY[$iI] }
+            else {
+                $j = $iI - 8
+                $rowDy = -58
+                if (($j % 2) -eq 1) { $rowDy = 26 }
+                $tx = $hx - 320 * 2.8 - [math]::Floor($j / 2) * 110
+                $ty = $hy + $rowDy
+            }
+            $ty = [math]::Max($top + 30, [math]::Min($bottom - 30, $ty))
         }
-        $ps.Ph = $ps.Ph + 0.006 + [math]::Min(0.03, $nd.IoBps / 8MB)
+        $tx = [double]$tx; $ty = [double]$ty
+        if ($isNew) { $ps.X = $tx; $ps.Y = $ty }
+        # Node hanya berpindah jika urutannya berubah (misalnya ada aplikasi baru atau yang lebih aktif)
+        if (-not $ps.Manual) {
+            $ps.X = $ps.X + ($tx - $ps.X) * 0.05
+            $ps.Y = $ps.Y + ($ty - $ps.Y) * 0.05
+        }
+        $eP = [math]::Min(1.0, [math]::Log10(1 + $totP / 1KB) / 3.0)
+        if ($totP -ge 256) { $ps.Ph = $ps.Ph + 0.002 + 0.01 * $eP }
 
         $x = [int]$ps.X; $y = [int]$ps.Y
         $c = Get-ScoreColor $nd.Score
@@ -1192,7 +1775,11 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
 
         if ($nconn -gt 0) {
             $lw = [int][math]::Min(3, 1 + [math]::Floor($nconn * 0.4))
-            $g.DrawLine((Get-Pen 120 $tr $tgn $tb $lw), $x, $y, $hx, $hy)
+            $dxh = [double]($x - $hx); $dyh = [double]($y - $hy)
+            $dh = [math]::Sqrt($dxh * $dxh + $dyh * $dyh)
+            if ($dh -lt 1) { $dh = 1 }
+            $exh = $hx + $dxh / $dh * 46; $eyh = $hy + $dyh / $dh * 46
+            $g.DrawLine((Get-Pen 120 $tr $tgn $tb $lw), [single]$x, [single]$y, [single]$exh, [single]$eyh)
             if ($script:EstOk) {
                 $cnt = [math]::Min(8, 1 + [int][math]::Floor([math]::Log10(1 + $totN / 1KB) * 2))
                 if ($totN -lt 256) { $cnt = 0 }
@@ -1203,31 +1790,74 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
                     if ($k -lt $nDown) {
                         $px = $hx + ($x - $hx) * $t; $py = $hy + ($y - $hy) * $t
                         $pbr = Get-Brush 255 120 255 160
+                        $pcr = 120; $pcg = 255; $pcb = 160
                     } else {
                         $px = $x + ($hx - $x) * $t; $py = $y + ($hy - $y) * $t
                         $pbr = Get-Brush 255 255 190 60
+                        $pcr = 255; $pcg = 190; $pcb = 60
                     }
+                    $g.FillEllipse((Get-Brush 70 $pcr $pcg $pcb), $px - 7, $py - 7, 14, 14)
                     $g.FillEllipse($pbr, $px - 3, $py - 3, 6, 6)
                 }
             } else {
                 $cntOld = [math]::Min(6, 1 + [int][math]::Floor([math]::Log10(1 + $nd.IoBps / 1KB) * 2))
+                if ($totP -lt 256) { $cntOld = 0 }
                 for ($k = 0; $k -lt $cntOld; $k++) {
                     $t = ($ps.Ph + $k / $cntOld) % 1
-                    if ($k % 2 -eq 1) { $t = 1 - $t; $pbr = Get-Brush 255 150 240 255 } else { $pbr = Get-Brush 255 $tr $tgn $tb }
+                    if ($k % 2 -eq 1) { $t = 1 - $t; $pbr = Get-Brush 255 150 240 255; $pcr = 150; $pcg = 240; $pcb = 255 } else { $pbr = Get-Brush 255 $tr $tgn $tb; $pcr = $tr; $pcg = $tgn; $pcb = $tb }
                     $px = $x + ($hx - $x) * $t
                     $py = $y + ($hy - $y) * $t
+                    $g.FillEllipse((Get-Brush 70 $pcr $pcg $pcb), $px - 7, $py - 7, 14, 14)
                     $g.FillEllipse($pbr, $px - 3, $py - 3, 6, 6)
                 }
             }
         }
 
+        if ($nd.WbSession -and $nconn -eq 0) { $g.DrawLine((Get-Pen 110 0 210 255 1), [single]$x, [single]$y, [single]$hx, [single]$hy) }
         $gAlpha = 70
         if ($isHov -or $isSel) { $gAlpha = 140 }
         $gr = $rad + 8
-        $g.FillEllipse((Get-Brush $gAlpha $cr $cg $cb), $x - $gr, $y - $gr, $gr * 2, $gr * 2)
+        # Node aktif berdenyut; cepat dan kuat mengikuti kecepatan download node itu
+        # Warna denyut node aktif: oranye neon, supaya beda dengan warna risiko node biasa
+        $pulseA = 0.0; $dlEn = 0.0; $glR = $cr; $glG = $cg; $glB = $cb
+        if ($script:StarSlot.ContainsKey([int]$nd.Pid)) {
+            $dlEn = [math]::Min(1.0, [math]::Log10(1 + $dlN / 1KB) / 3.0)
+            $pulseA = [math]::Abs([math]::Sin($script:Frame * (0.06 + 0.22 * $dlEn)))
+            $gr = $rad + 8 + $pulseA * (3 + 10 * $dlEn)
+            $gAlpha = [int](90 + 120 * $pulseA)
+            # Upload dominan = oranye, download dominan = biru; makin cepat, warna makin gelap
+            $ulEn = [math]::Min(1.0, [math]::Log10(1 + $ulN / 1KB) / 3.0)
+            # Dua arah (keduanya cukup besar): warna bergantian biru dan oranye tiap denyut
+            $mxN = [math]::Max($dlN, $ulN); $mnN = [math]::Min($dlN, $ulN)
+            $bidi = (($mxN -ge 1024) -and ($mnN -ge 0.3 * $mxN))
+            $flipS = [math]::Sin($script:Frame * (0.06 + 0.22 * $dlEn))
+            $useOrange = ($ulN -gt $dlN)
+            if ($bidi) { $useOrange = ($flipS -lt 0) }
+            if ($useOrange) {
+                $glR = 255; $glG = [int](150 - 80 * $ulEn); $glB = [int](30 - 25 * $ulEn)
+                $rimR = 255; $rimG = [int](200 - 90 * $ulEn); $rimB = [int](140 - 100 * $ulEn)
+            } else {
+                $glR = [int](40 - 40 * $dlEn); $glG = [int](170 - 120 * $dlEn); $glB = [int](255 - 95 * $dlEn)
+                $rimR = [int](150 - 110 * $dlEn); $rimG = [int](230 - 150 * $dlEn); $rimB = [int](255 - 50 * $dlEn)
+            }
+        }
+        $g.FillEllipse((Get-Brush $gAlpha $glR $glG $glB), $x - $gr, $y - $gr, $gr * 2, $gr * 2)
+        if ($script:StarSlot.ContainsKey([int]$nd.Pid)) {
+            # Efek neon: lapisan cahaya luar + garis tepi terang yang ikut berdenyut
+            $g.FillEllipse((Get-Brush ([int](40 + 70 * $pulseA)) $glR $glG $glB), $x - $gr - 6, $y - $gr - 6, ($gr + 6) * 2, ($gr + 6) * 2)
+            $g.DrawEllipse((Get-Pen ([int](180 + 75 * $pulseA)) $rimR $rimG $rimB 2), $x - $gr, $y - $gr, $gr * 2, $gr * 2)
+        }
+        if ($pulseA -gt 0.05) {
+            # Cincin yang memancar keluar saat denyut
+            $rr = $rad + 12 + 16 * $pulseA * (0.3 + $dlEn)
+            $ra = [int](30 + 120 * (1 - $pulseA) * (0.3 + $dlEn))
+            if ($ra -gt 255) { $ra = 255 }
+            $g.DrawEllipse((Get-Pen $ra $glR $glG $glB 2), $x - $rr, $y - $rr, $rr * 2, $rr * 2)
+        }
 
         if ($nd.Score -ge 2) {
-            $ringR = $rad + 6 + [math]::Abs([math]::Sin($script:Frame * 0.1)) * 6
+            $ringR = $rad + 6
+            if ($totP -ge 256) { $ringR = $rad + 6 + [math]::Abs([math]::Sin($script:Frame * 0.1)) * 6 }
             $g.DrawEllipse((Get-Pen 200 $cr $cg $cb 2), $x - $ringR, $y - $ringR, $ringR * 2, $ringR * 2)
         }
 
@@ -1240,8 +1870,9 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
         }
 
         $nm = ([string]$nd.Name) -replace '\.exe$', ''
-        $g.DrawString([string]$nconn, $fontM, $brWhite, ($x - 6), ($y - 9))
-        $g.DrawString($nm, $fontS, $brWhite, ($x - $rad), ($y + $rad + 3))
+        [void]$lblQueue.Add(@([string]$nconn, $fontM, $brWhite, [single]$x, [single]($y - 9), $false, $true))
+        $wantLbl = $script:StarSlot.ContainsKey([int]$nd.Pid)
+        [void]$lblQueue.Add(@([string]$nm, $fontS, $brWhite, [single]$x, [single]($y + $rad + 3), $true, $true))
         $rl = ''
         if ($nd.Score -ge 2) { $rl = '  ' + (Get-RiskLabel $nd.Score) }
         $stName = 'KONEKSI'
@@ -1250,12 +1881,23 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
             $stName = Get-Activity $dlN $ulN
             $stBrush = Get-ActBrush $stName
         }
+        if ($nd.WbSession -and $nconn -eq 0) { $stName = 'SESI WINBOX'; $stBrush = Get-Brush 255 0 210 255 }
         $stLbl = $stName + $rl
-        $g.DrawString($stLbl, $fontS, $stBrush, ($x - $rad), ($y + $rad + 15))
+        [void]$lblQueue.Add(@([string]$stLbl, $fontS, $stBrush, [single]$x, [single]($y + $rad + 15), $true, $true))
         if ($script:EstOk) {
             $rateLbl = 'DL ' + (Format-Rate $dlN) + '  UL ' + (Format-Rate $ulN)
-            $g.DrawString($rateLbl, $fontS, $brDim, ($x - $rad), ($y + $rad + 27))
+            if ($wantLbl) { [void]$lblQueue.Add(@([string]$rateLbl, $fontS, $brDim, [single]$x, [single]($y + $rad + 27), $true, $true)) }
         }
+    }
+    # Label digambar paling akhir, di atas garis dan bubble, dengan latar agar tetap terbaca
+    foreach ($lq in $lblQueue) {
+        $tsz = $g.MeasureString((Tr ([string]$lq[0])), $lq[1])
+        $lx = [single]$lq[3]
+        if ($lq[6]) { $lx = [single]($lq[3] - $tsz.Width / 2) }
+        if ($lq[5]) {
+            $g.FillRectangle((Get-Brush 190 10 13 20), ($lx - 3), ([single]$lq[4] - 1), [single]($tsz.Width + 4), [single]($tsz.Height - 2))
+        }
+        $g.DrawString((Tr ([string]$lq[0])), $lq[1], $lq[2], $lx, [single]$lq[4])
     }
     $shown = @{}
     foreach ($nd in $nodes) { $shown[$nd.Pid] = $true }
@@ -1287,10 +1929,11 @@ function Draw-Canvas($g, [int]$CW, [int]$CH) {
         $sc = Get-ScoreColor $hp2.Score
         $g.DrawRectangle((Get-Pen 255 ([int]$sc.R) ([int]$sc.G) ([int]$sc.B) 1), $tx2, $ty2, $tw, $th)
         for ($li = 0; $li -lt $lines.Count; $li++) {
-            $g.DrawString([string]$lines[$li], $fontS, $brWhite, ($tx2 + 8), ($ty2 + 6 + $li * 16))
+            $g.DrawString((Tr ([string]$lines[$li])), $fontS, $brWhite, ($tx2 + 8), ($ty2 + 6 + $li * 16))
         }
     }
     $g.ResetTransform()
+    if (-not $script:Loaded -and -not $script:LastErr) { Draw-Loading $g $CW $CH }
 }
 
 # ---------- Bilah atas: gradien, kapsul status, dan tata letak ----------
@@ -1314,33 +1957,46 @@ function Draw-Top($g, [int]$W, [int]$H) {
     $g.FillRectangle($bg, $bgRect)
     $bg.Dispose()
     $g.DrawLine((Get-Pen 255 0 210 255 2), 0, ($H - 1), $W, ($H - 1))
-    $g.DrawLine((Get-Pen 60 0 210 255 1), 0, 44, $W, 44)
+    $g.DrawLine((Get-Pen 60 0 210 255 1), 0, 47, $W, 47)
+    # Kapsul status digambar di sini bersama teksnya, sehingga kotak dan isi selalu sejajar
+    # Lebar tiap kapsul dikunci ke ukuran terbesar yang pernah tampil, supaya kapsul lain tidak ikut bergeser
+    if (-not $script:PillW) { $script:PillW = @{} }
+    $px = 16
     foreach ($k in @('proc', 'net', 'rate', 'susp', 'upd')) {
         $c = $script:PillLbl[$k]
         if (-not $c) { continue }
-        $r = New-Object System.Drawing.Rectangle -ArgumentList @(($c.Left - 14), ($c.Top - 8), ($c.Width + 28), ($c.Height + 16))
+        $txt = [string]$c.Text
+        $sz = $g.MeasureString($txt, $c.Font)
+        $tw = [int][math]::Ceiling($sz.Width)
+        if (-not $script:PillW.ContainsKey($k) -or $tw -gt [int]$script:PillW[$k]) { $script:PillW[$k] = $tw }
+        $pw = [int]$script:PillW[$k] + 40
+        $pr = New-Object System.Drawing.Rectangle -ArgumentList @([int]$px, 55, [int]$pw, 34)
         $fc = $c.ForeColor
-        Fill-Round $g $r 9 (Get-Brush 235 24 32 48) (Get-Pen 255 ([int]$fc.R) ([int]$fc.G) ([int]$fc.B) 1)
-        if ($k -eq 'rate') {
-            $cy = $c.Top + [int]($c.Height / 2)
-            $g.FillEllipse((Get-ActBrush $script:NetAct), ($r.X + 9), ($cy - 4), 8, 8)
-        }
+        Fill-Round $g $pr 10 (Get-Brush 235 24 32 48) (Get-Pen 200 ([int]$fc.R) ([int]$fc.G) ([int]$fc.B) 1)
+        # Titik kecil di kiri tiap kapsul; untuk download/upload warnanya mengikuti status aktivitas
+        $cy = $pr.Y + [single]($pr.Height / 2)
+        $dotBr = Get-Brush 255 ([int]$fc.R) ([int]$fc.G) ([int]$fc.B)
+        if ($k -eq 'rate') { $dotBr = Get-ActBrush $script:NetAct }
+        $g.FillEllipse($dotBr, ([single]($px + 10)), ($cy - 4), [single]8, [single]8)
+        $ty = $pr.Y + ($pr.Height - $sz.Height) / 2
+        $g.DrawString($txt, $c.Font, (Get-Brush 255 ([int]$fc.R) ([int]$fc.G) ([int]$fc.B)), [single]($px + 26), [single]$ty)
+        $px = $px + $pw + 10
     }
 }
 
 function Layout-Top {
     if (-not $pnlTop) { return }
     $W = $pnlTop.Width
-    $lblTitle.Location = New-Object System.Drawing.Point 16, 10
-    $btnRefresh.Location = New-Object System.Drawing.Point ($W - 200), 8
-    $btnExport.Location  = New-Object System.Drawing.Point ($W - 104), 8
-    $x = 18
-    foreach ($k in @('proc', 'net', 'rate', 'susp', 'upd')) {
-        $c = $script:PillLbl[$k]
-        $pad = 14
-        if ($k -eq 'rate') { $pad = 30 }
-        $c.Location = New-Object System.Drawing.Point ($x + $pad), 56
-        $x = $x + $pad + $c.Width + 14 + 10
+    # Baris 1 (tinggi 48 px, pusat y = 24): judul, pilihan bahasa, dan tombol sejajar di tengah
+    $mid = 24
+    $lblTitle.Location = New-Object System.Drawing.Point 16, ($mid - [int]($lblTitle.Height / 2))
+    $btnExport.Size  = New-Object System.Drawing.Size 90, 28
+    $btnRefresh.Size = New-Object System.Drawing.Size 90, 28
+    $btnExport.Location  = New-Object System.Drawing.Point ($W - 106), ($mid - 14)
+    $btnRefresh.Location = New-Object System.Drawing.Point ($W - 204), ($mid - 14)
+    if ($cmbLang) {
+        $cmbLang.Size = New-Object System.Drawing.Size 170, 28
+        $cmbLang.Location = New-Object System.Drawing.Point ($W - 204 - 12 - 170), ($mid - 14)
     }
 }
 
@@ -1350,13 +2006,13 @@ function Get-Activity($dl, $ul) {
     if (($dv + $uv) -lt 256) { return 'IDLE' }
     if ($dv -gt (3 * $uv)) { return 'DOWNLOAD' }
     if ($uv -gt (3 * $dv)) { return 'UPLOAD' }
-    return 'DUA ARAH'
+    return 'BIDIRECTIONAL'
 }
 
 function Get-ActBrush($name) {
     if ($name -eq 'DOWNLOAD') { return (Get-Brush 255 120 255 160) }
     if ($name -eq 'UPLOAD')   { return (Get-Brush 255 255 190 60) }
-    if ($name -eq 'DUA ARAH') { return (Get-Brush 255 0 210 255) }
+    if ($name -eq 'BIDIRECTIONAL') { return (Get-Brush 255 0 210 255) }
     return (Get-Brush 255 150 160 180)
 }
 
@@ -1415,6 +2071,57 @@ function Set-DoubleBuffer($ctrl) {
     if ($prop) { $prop.SetValue($ctrl, $true, $null) }
 }
 
+Add-Type -ReferencedAssemblies 'System.Windows.Forms' -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+public class LvSorter : IComparer {
+    public int Column = 0;
+    public bool Desc = false;
+    public int Compare(object a, object b) {
+        string x = ((ListViewItem)a).SubItems[Column].Text;
+        string y = ((ListViewItem)b).SubItems[Column].Text;
+        double dx, dy;
+        int c;
+        if (TryNum(x, out dx) && TryNum(y, out dy)) c = dx.CompareTo(dy);
+        else c = string.Compare(x, y, StringComparison.CurrentCultureIgnoreCase);
+        return Desc ? -c : c;
+    }
+    static bool TryNum(string s, out double v) {
+        v = 0;
+        if (string.IsNullOrEmpty(s)) return false;
+        Match m = Regex.Match(s, @"^\s*(-?\d[\d.,]*)\s*(B|KB|MB|GB|TB)?(/s)?\s*$");
+        if (!m.Success) return false;
+        double n;
+        if (!double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.CurrentCulture, out n)) return false;
+        double mul = 1;
+        switch (m.Groups[2].Value) {
+            case "KB": mul = 1024; break;
+            case "MB": mul = 1048576; break;
+            case "GB": mul = 1073741824; break;
+            case "TB": mul = 1099511627776; break;
+        }
+        v = n * mul;
+        return true;
+    }
+}
+'@
+
+# Panah urutan di judul kolom: (naik) atau (turun)
+function Set-SortArrows($lv) {
+    $sorter = $lv.ListViewItemSorter
+    for ($i = 0; $i -lt $lv.Columns.Count; $i++) {
+        $baseText = Tr ([string]$lv.Columns[$i].Tag)
+        $t = $baseText
+        if ($sorter -and $sorter.Column -eq $i) { if ($sorter.Desc) { $t = $baseText + ' (turun)' } else { $t = $baseText + ' (naik)' } }
+        $lv.Columns[$i].Text = $t
+    }
+}
+
+function Sort-List($lv) { if ($lv.ListViewItemSorter) { $lv.Sort() } }
+
 function New-LV($cols, $widths) {
     $lv = New-Object System.Windows.Forms.ListView
     $lv.View = 'Details'
@@ -1424,8 +2131,15 @@ function New-LV($cols, $widths) {
     $lv.BorderStyle = 'None'
     $lv.BackColor = Get-Col 255 22 25 34
     $lv.ForeColor = Get-Col 255 225 230 240
-    for ($i = 0; $i -lt $cols.Count; $i++) { [void]$lv.Columns.Add([string]$cols[$i], [int]$widths[$i]) }
+    for ($i = 0; $i -lt $cols.Count; $i++) { [void]$lv.Columns.Add([string]$cols[$i], [int]$widths[$i]); $lv.Columns[$i].Tag = [string]$cols[$i] }
     $lv.ContextMenuStrip = $ctx
+    $lv.Add_ColumnClick({ param($s, $e)
+        $sorter = $s.ListViewItemSorter
+        if ($sorter -and $sorter.Column -eq $e.Column) { $sorter.Desc = -not $sorter.Desc }
+        else { $sorter = New-Object LvSorter; $sorter.Column = [int]$e.Column; $s.ListViewItemSorter = $sorter }
+        $s.Sort()
+        Set-SortArrows $s
+    })
     # Double klik baris: salin seluruh isi baris (dipisah tab, bisa langsung ditempel ke Excel)
     $lv.Add_DoubleClick({ param($s, $e)
         $pt = $s.PointToClient([System.Windows.Forms.Control]::MousePosition)
@@ -1474,6 +2188,31 @@ function New-LV($cols, $widths) {
     })
     Set-DoubleBuffer $lv
     return $lv
+}
+
+# Kotak cari di atas tabel: mengosongkan kata cari menampilkan semua baris lagi
+function New-SearchBar($tp, $lv) {
+    $pnl = New-Object System.Windows.Forms.Panel
+    $pnl.Dock = 'Top'; $pnl.Height = 30
+    $pnl.BackColor = Get-Col 255 18 20 28
+    $lbl = New-Lbl 'Cari:' 8 6 50 $fontM
+    $lbl.ForeColor = Get-Col 255 150 240 255
+    $tb = New-Object System.Windows.Forms.TextBox
+    $tb.Location = New-Object System.Drawing.Point 60, 4
+    $tb.Size = New-Object System.Drawing.Size 320, 22
+    $tb.BackColor = Get-Col 255 22 25 34
+    $tb.ForeColor = Get-Col 255 225 230 240
+    $tb.BorderStyle = 'FixedSingle'
+    $tb.Font = $fontM
+    $tb.Tag = $lv
+    $tb.Add_TextChanged({ param($s, $e)
+        $script:SearchText[$s.Tag] = [string]$s.Text
+        $script:TabVer = @{}
+        Update-Tab
+    })
+    [void]$pnl.Controls.Add($lbl)
+    [void]$pnl.Controls.Add($tb)
+    [void]$tp.Controls.Add($pnl)
 }
 
 function New-Lbl($text, $x, $y, $w, $font) {
@@ -1537,6 +2276,8 @@ try {
     $form.Text = 'Borneo Monitor Proses v5.14  |  by Nanda Diaz Arizona  [' + $modeText + ']'
     $form.Size = New-Object System.Drawing.Size 1240, 820
     $form.StartPosition = 'CenterScreen'
+    # Jendela tetap di atas jendela lain (termasuk Windows Explorer) agar tidak tertutup
+    $form.TopMost = $true
     $form.BackColor = Get-Col 255 18 20 28
     $form.ForeColor = Get-Col 255 230 235 245
     $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
@@ -1562,7 +2303,7 @@ try {
         if ($id -le 0 -or -not $script:ByPid.ContainsKey($id)) { return }
         $pth = [string]$script:ByPid[$id].Path
         if (-not $pth -or -not (Test-Path -LiteralPath $pth -PathType Leaf)) {
-            [void][System.Windows.Forms.MessageBox]::Show('File program tidak ditemukan.', 'VirusTotal')
+            [void][System.Windows.Forms.MessageBox]::Show((Tr 'File program tidak ditemukan.'), 'VirusTotal')
             return
         }
         try {
@@ -1573,7 +2314,7 @@ try {
             $hash = ([System.BitConverter]::ToString($hb)).Replace('-', '')
             Start-Process ('https://www.virustotal.com/gui/file/' + $hash)
         } catch {
-            [void][System.Windows.Forms.MessageBox]::Show('Gagal menghitung hash: ' + $_.Exception.Message, 'VirusTotal')
+            [void][System.Windows.Forms.MessageBox]::Show((Tr 'Gagal menghitung hash: ') + $_.Exception.Message, 'VirusTotal')
         }
     })
 
@@ -1583,7 +2324,7 @@ try {
         if ($id -gt 0) { $p = $script:ByPid[$id] }
         if (-not $p) { return }
         if (-not $p.Path) {
-            [void][System.Windows.Forms.MessageBox]::Show('Path proses tidak terbaca. Coba jalankan sebagai Administrator, atau proses sudah berhenti.', 'Info')
+            [void][System.Windows.Forms.MessageBox]::Show((Tr 'Path proses tidak terbaca. Coba jalankan sebagai Administrator, atau proses sudah berhenti.'), 'Info')
             return
         }
         Start-Process explorer.exe -ArgumentList ('/select,"' + $p.Path + '"')
@@ -1607,7 +2348,7 @@ try {
             if ($c.Kind -eq 'publik') { $target = $c; break }
         }
         if (-not $target) {
-            [void][System.Windows.Forms.MessageBox]::Show('Proses ini tidak punya koneksi internet aktif.', 'Rute')
+            [void][System.Windows.Forms.MessageBox]::Show((Tr 'Proses ini tidak punya koneksi internet aktif.'), 'Rute')
             return
         }
         $ip = ([string]$target.RAddr).Trim('[', ']')
@@ -1618,12 +2359,12 @@ try {
         $id = Get-CtxPid
         if ($id -lt 0) { return }
         if ($id -le 4 -or $id -eq $SelfPid) {
-            [void][System.Windows.Forms.MessageBox]::Show('Proses sistem / aplikasi ini tidak boleh dihentikan dari sini.', 'Info')
+            [void][System.Windows.Forms.MessageBox]::Show((Tr 'Proses sistem / aplikasi ini tidak boleh dihentikan dari sini.'), 'Info')
             return
         }
         $p = $script:ByPid[$id]
         if (-not $p) { return }
-        $ans = [System.Windows.Forms.MessageBox]::Show(("Hentikan '" + $p.Name + "' (PID " + $id + ")?`nData yang belum disimpan bisa hilang."), 'Konfirmasi', 'YesNo', 'Warning')
+        $ans = [System.Windows.Forms.MessageBox]::Show((Tr ("Hentikan '" + $p.Name + "' (PID " + $id + ")?`nData yang belum disimpan bisa hilang.")), 'Konfirmasi', 'YesNo', 'Warning')
         if ($ans -eq 'Yes') {
             Stop-Process -Id $id -Force
             Start-Collect
@@ -1631,12 +2372,23 @@ try {
     })
 
     $pnlTop = New-Object System.Windows.Forms.Panel
-    $pnlTop.Dock = 'Top'; $pnlTop.Height = 92
+    $pnlTop.Dock = 'Top'; $pnlTop.Height = 96
     $pnlTop.BackColor = Get-Col 255 26 30 42
     $pnlTop.Add_Paint({ param($s, $e) Draw-Top $e.Graphics $s.Width $s.Height })
     $pnlTop.Add_Resize({ Layout-Top; $pnlTop.Invalidate() })
+    $cmbLang = New-Object System.Windows.Forms.ComboBox
+    $cmbLang.DropDownStyle = 'DropDownList'
+    $cmbLang.FlatStyle = 'Flat'
+    $cmbLang.BackColor = Get-Col 255 40 60 90
+    $cmbLang.ForeColor = Get-Col 255 230 235 245
+    $cmbLang.Size = New-Object System.Drawing.Size 160, 26
+    [void]$cmbLang.Items.Add('Bahasa Indonesia')
+    [void]$cmbLang.Items.Add('English')
+    $cmbLang.SelectedIndex = $(if ($script:Lang -eq 'en') { 1 } else { 0 })
+    $cmbLang.Add_SelectedIndexChanged({ Set-Lang ($cmbLang.SelectedIndex -eq 1) })
+    [void]$pnlTop.Controls.Add($cmbLang)
 
-    $lblTitle = New-Lbl 'BORNEO MONITOR PROSES' 16 10 360 $fontT
+    $lblTitle = New-Lbl 'BORNEO MONITOR PROSES' 16 13 360 $fontT
     $lblTitle.AutoSize = $true
     $lblTitle.ForeColor = Get-Col 255 0 210 255
     $lblProc = New-Lbl 'Memuat data...' 0 56 120 $fontM
@@ -1654,6 +2406,10 @@ try {
     $lblUpd = New-Lbl '' 0 56 120 $fontS
     $lblUpd.AutoSize = $true
     $lblUpd.ForeColor = Get-Col 255 150 160 180
+    $lblNet.Text  = 'Internet: menunggu data'
+    $lblRate.Text = 'DL -   UL -'
+    $lblSusp.Text = 'Mencurigakan: -'
+    $lblUpd.Text  = 'Update: -'
     $btnRefresh = New-Btn 'Refresh' 0 8
     $btnExport  = New-Btn 'Ekspor' 0 8
     $btnRefresh.Size = New-Object System.Drawing.Size 90, 30
@@ -1661,6 +2417,9 @@ try {
     $btnRefresh.Add_Click({ Start-Collect })
     $btnExport.Add_Click({ Export-Report })
     $script:PillLbl = @{ proc = $lblProc; net = $lblNet; rate = $lblRate; susp = $lblSusp; upd = $lblUpd }
+    # Label hanya sumber teks; kapsulnya digambar oleh Draw-Top
+    foreach ($pl in @($lblProc, $lblNet, $lblRate, $lblSusp, $lblUpd)) { $pl.Visible = $false }
+    Set-DoubleBuffer $pnlTop
     foreach ($c0 in @($lblTitle, $lblProc, $lblNet, $lblRate, $lblSusp, $lblUpd, $btnRefresh, $btnExport)) { [void]$pnlTop.Controls.Add($c0) }
     Layout-Top
 
@@ -1737,8 +2496,20 @@ try {
     $tpNic    = New-Object System.Windows.Forms.TabPage 'Info jaringan'
     $tpRoute  = New-Object System.Windows.Forms.TabPage 'Rute jaringan'
     $tpAuto   = New-Object System.Windows.Forms.TabPage 'Autorun'
+    $tpPort   = New-Object System.Windows.Forms.TabPage 'Port terbuka'
     $lvAuto   = New-LV @('Sumber', 'Nama', 'Perintah / lokasi', 'Status', 'Catatan') @(130, 200, 420, 110, 280)
     [void]$tpAuto.Controls.Add($lvAuto)
+    New-SearchBar $tpAuto $lvAuto
+    $lvPort   = New-LV @('Status', 'Proto', 'Alamat', 'Port', 'PID', 'Proses', 'Dimiliki oleh', 'Layanan', 'Penerbit', 'Jangkauan', 'Catatan', 'Path') @(90, 55, 130, 60, 55, 150, 300, 200, 230, 130, 230, 340)
+    [void]$tpPort.Controls.Add($lvPort)
+    $pnlPort = New-Object System.Windows.Forms.Panel
+    $pnlPort.Dock = 'Top'; $pnlPort.Height = 30
+    $pnlPort.BackColor = Get-Col 255 18 20 28
+    $lblPort = New-Lbl 'Port yang sedang terbuka (LISTENING) di komputer ini. "Semua antarmuka" bisa dihubungi dari jaringan lain.' 8 4 1000 $fontM
+    $lblPort.ForeColor = Get-Col 255 150 240 255
+    [void]$pnlPort.Controls.Add($lblPort)
+    [void]$tpPort.Controls.Add($pnlPort)
+    New-SearchBar $tpPort $lvPort
     $pnlRoute = New-Object System.Windows.Forms.Panel
     $pnlRoute.Dock = 'Top'; $pnlRoute.Height = 30
     $pnlRoute.BackColor = Get-Col 255 18 20 28
@@ -1775,22 +2546,28 @@ try {
     [void]$pnlNic.Controls.Add($lblTotal)
 
     [void]$tpApp.Controls.Add($lvApp)
+    New-SearchBar $tpApp $lvApp
     [void]$tpConn.Controls.Add($lvConn)
+    New-SearchBar $tpConn $lvConn
     [void]$tpIp.Controls.Add($lvIp)
+    New-SearchBar $tpIp $lvIp
     [void]$tpSus.Controls.Add($lvSus)
+    New-SearchBar $tpSus $lvSus
     [void]$tpAll.Controls.Add($lvAll)
+    New-SearchBar $tpAll $lvAll
     [void]$tpNic.Controls.Add($lvNic)
     [void]$tpNic.Controls.Add($pnlNic)
-    foreach ($tp in @($tpDetail, $tpApp, $tpConn, $tpIp, $tpSus, $tpAll, $tpNic, $tpRoute, $tpAuto)) { [void]$tabs.TabPages.Add($tp) }
+    New-SearchBar $tpNic $lvNic
+    foreach ($tp in @($tpDetail, $tpApp, $tpConn, $tpIp, $tpSus, $tpAll, $tpNic, $tpRoute, $tpAuto, $tpPort)) { [void]$tabs.TabPages.Add($tp) }
     $tabs.Add_SelectedIndexChanged({ Update-Tab })
 
     [void]$form.Controls.Add($tabs)
     [void]$form.Controls.Add($canvas)
     [void]$form.Controls.Add($pnlTop)
 
-    # Timer: pengumpulan data dimulai tiap 3 detik, hasil diambil tiap 150 ms, animasi tiap 60 ms
+    # Timer: pengumpulan data dimulai tiap 1 detik (dilewati jika masih berjalan), hasil diambil tiap 150 ms, animasi tiap 40 ms
     $tmrData = New-Object System.Windows.Forms.Timer
-    $tmrData.Interval = 3000
+    $tmrData.Interval = 1000
     $tmrData.Add_Tick({ if ($form.WindowState -ne 'Minimized') { Start-Collect } })
 
     $tmrPoll = New-Object System.Windows.Forms.Timer
@@ -1798,7 +2575,7 @@ try {
     $tmrPoll.Add_Tick({ Poll-Collect; Poll-Trace })
 
     $tmrAnim = New-Object System.Windows.Forms.Timer
-    $tmrAnim.Interval = 60
+    $tmrAnim.Interval = 40
     $tmrAnim.Add_Tick({ if ($form.WindowState -ne 'Minimized') { $script:Frame++; $canvas.Invalidate() } })
 
     $form.Add_FormClosed({
@@ -1816,8 +2593,9 @@ try {
         Layout-Top
     })
 
+    Apply-Lang
     [void][System.Windows.Forms.Application]::Run($form)
 }
 catch {
-    [void][System.Windows.Forms.MessageBox]::Show(('Terjadi kesalahan:' + "`n" + $_.Exception.Message), 'Monitor Proses', 'OK', 'Error')
+    [void][System.Windows.Forms.MessageBox]::Show(((Tr 'Terjadi kesalahan:') + "`n" + $_.Exception.Message), 'Monitor Proses', 'OK', 'Error')
 }
