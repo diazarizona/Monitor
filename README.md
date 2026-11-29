@@ -61,20 +61,26 @@ Right-click menu on a process:
 ## Features
 
 **Interactive visualization**
-- Bubbles can be clicked, dragged, and repositioned. Positions stay until you press *Reset layout*.
+- Bubbles can be clicked and dragged. Positions stay until you press *Rearrange*.
+- Active processes move to the front, near the INTERNET hub, and stay there while they have traffic. They return to the grid only after 2 minutes without activity. Idle processes stay still.
+- The canvas shows up to 20 bubbles. Suspicious processes come first, then WinBox sessions, then the most active processes.
 - Zoom with the mouse wheel, or with the `-`, percentage, and `+` buttons in the filter bar.
 - Pan the view by dragging an empty area.
-- Filters: *All*, *Network*, *Suspicious*, and *Reset layout*.
+- Filters: *All*, *Network*, *Suspicious*, and *Rearrange*.
 
 **Traffic direction**
 - Green particles for download, orange particles for upload.
-- Per-process labels: DOWNLOAD, UPLOAD, TWO-WAY, or IDLE.
+- Active bubbles pulse in neon blue for download and neon orange for upload. Darker colors mean faster traffic. If both directions are busy, the pulse alternates between blue and orange.
+- Per-process labels: DOWNLOAD, UPLOAD, BIDIRECTIONAL, or IDLE.
 - Requires Administrator rights to read per-connection data.
 
 **Connection colors**
 - Cyan for public addresses.
 - Purple for local addresses.
 - Red for ports often used by backdoors.
+
+**Bottom strip**
+- Each dot is a process with no network connection. Amber means a risk score of 2 or higher, and red means 4 or higher. Other dots are normal processes.
 
 **Lists and details**
 - Tabs: Process detail, Desktop apps, Connections, Remote IP, Suspicious, All processes, Network info, Route, and Autorun.
@@ -148,7 +154,7 @@ Unblock-File .\Monitor-Proses.ps1
 ## Usage
 
 1. **Select a process**: click a bubble or a table row. Details appear in the *Process detail* tab.
-2. **Move a bubble**: drag it. Press *Reset layout* to return to the automatic layout.
+2. **Move a bubble**: drag it. Press *Rearrange* to return to the automatic layout.
 3. **Zoom**: scroll the mouse over the visual area, or use the `-`, `+`, and percentage buttons. Click the percentage to return to 100%.
 4. **Pan**: drag an empty area of the visual.
 5. **Right-click a process**:
@@ -169,8 +175,9 @@ Unblock-File .\Monitor-Proses.ps1
    - install the **ps2exe** module if it is missing,
    - build `BorneoMonitorProses.exe` from `Monitor-Proses.ps1`,
    - use `monitor.ico` as the icon if the file exists.
-2. If a code signing certificate named `CN=Nanda Diaz Arizona` exists in `Cert:\CurrentUser\My`, the `.exe` is signed automatically.
+2. If a code signing certificate named `CN=Nanda Diaz Arizona` exists in `Cert:\CurrentUser\My`, the `.exe` is signed automatically. If the timestamp server is unreachable, it signs without a timestamp.
 3. The result runs as a portable app, with no installation.
+4. The output file is `BorneoMonitorProses.exe`. If signing fails with "being used by another process", close the running app and build again.
 
 To create a self-signed certificate for testing:
 
@@ -234,6 +241,9 @@ Scheduled Tasks need Windows 8 or newer. The tab refreshes about once per minute
 **Building the exe fails to install ps2exe**
 Make sure the computer is online and PowerShell Gallery is reachable. Run `Install-Module ps2exe -Scope CurrentUser` manually to see the error.
 
+**Build fails with "being used by another process"**
+Close `BorneoMonitorProses.exe` (check Task Manager), then run `Build-Exe.bat` again.
+
 **Errors are logged**
 Check `monitor-error.log` in the app folder. Every error is recorded there.
 
@@ -267,6 +277,7 @@ Open an issue to report a bug or suggest a feature. For code changes, open a pul
 
 | Version | Main changes |
 |---------|--------------|
+| 5.14 | Active bubbles move to the front and hold their place while busy; idle bubbles stay still with names and status; neon pulse colors by traffic direction; suspicious and WinBox processes always shown (up to 20 bubbles); build output is `BorneoMonitorProses.exe` |
 | 5.x | Interactive visualization with traffic direction, risk detection, Route tab, Autorun tab, total data, DNS domain names, beacon detection, zoom, and VirusTotal hash lookup |
 
 ---
@@ -343,13 +354,16 @@ Menu klik kanan proses:
 ## Fitur
 
 **Visual interaktif**
-- Bubble bisa diklik, digeser, dan dipindahkan. Posisinya tetap sampai tombol *Susun ulang* ditekan.
+- Bubble bisa diklik dan digeser. Posisinya tetap sampai tombol *Susun ulang* ditekan.
+- Proses yang aktif maju ke depan, dekat bola INTERNET, dan tetap di sana selama ada trafik. Proses kembali ke susunan biasa hanya setelah 2 menit tanpa aktivitas. Proses yang idle tetap diam.
+- Kanvas menampilkan maksimal 20 bubble. Proses mencurigakan didahulukan, lalu sesi WinBox, lalu proses paling aktif.
 - Zoom dengan scroll mouse, atau dengan tombol `-`, persen, dan `+` di bilah filter.
 - Geser area pandangan dengan menyeret bagian kosong.
 - Filter: *Semua*, *Jaringan*, *Mencurigakan*, dan *Susun ulang*.
 
 **Arah trafik**
 - Partikel hijau untuk download dan oranye untuk upload.
+- Bubble aktif berdenyut biru neon untuk download dan oranye neon untuk upload. Warna makin gelap berarti trafik makin cepat. Jika kedua arah sama-sama sibuk, denyutnya bergantian biru dan oranye.
 - Label per proses: DOWNLOAD, UPLOAD, DUA ARAH, atau IDLE.
 - Membutuhkan hak Administrator agar data per koneksi bisa dibaca.
 
@@ -357,6 +371,9 @@ Menu klik kanan proses:
 - Cyan untuk alamat publik.
 - Ungu untuk alamat lokal.
 - Merah untuk port yang sering dipakai backdoor.
+
+**Strip bawah**
+- Setiap titik adalah proses tanpa koneksi jaringan. Oranye berarti skor risiko 2 atau lebih, merah berarti 4 atau lebih. Titik lainnya adalah proses biasa.
 
 **Daftar dan detail**
 - Tab Detail proses, Aplikasi desktop, Koneksi, IP remote, Mencurigakan, Semua proses, Info jaringan, Rute jaringan, dan Autorun.
@@ -451,8 +468,9 @@ Unblock-File .\Monitor-Proses.ps1
    - memasang modul **ps2exe** jika belum ada,
    - membuat `BorneoMonitorProses.exe` dari `Monitor-Proses.ps1`,
    - memakai `monitor.ico` sebagai ikon jika file itu ada.
-2. Jika ada sertifikat code signing bernama `CN=Nanda Diaz Arizona` di `Cert:\CurrentUser\My`, file `.exe` akan ditandatangani otomatis.
+2. Jika ada sertifikat code signing bernama `CN=Nanda Diaz Arizona` di `Cert:\CurrentUser\My`, file `.exe` akan ditandatangani otomatis. Jika server timestamp tidak bisa dihubungi, file ditandatangani tanpa timestamp.
 3. Hasilnya bisa dijalankan langsung sebagai portable, tanpa instalasi.
+4. File hasil build bernama `BorneoMonitorProses.exe`. Jika penandatanganan gagal dengan pesan "being used by another process", tutup aplikasi yang sedang berjalan lalu build ulang.
 
 Membuat sertifikat sendiri untuk uji coba:
 
@@ -516,6 +534,9 @@ Scheduled Task membutuhkan Windows 8 atau lebih baru. Tab ini diperbarui sekitar
 **Build exe gagal memasang ps2exe**
 Pastikan komputer terhubung ke internet dan PowerShell Gallery bisa diakses. Jalankan `Install-Module ps2exe -Scope CurrentUser` secara manual untuk melihat errornya.
 
+**Build gagal dengan "being used by another process"**
+Tutup `BorneoMonitorProses.exe` (cek di Task Manager), lalu jalankan `Build-Exe.bat` lagi.
+
 **Ada error yang tercatat**
 Lihat file `monitor-error.log` di folder aplikasi. Setiap error dicatat di sana.
 
@@ -549,6 +570,7 @@ Buka *issue* untuk melaporkan bug atau mengusulkan fitur. Untuk perubahan kode, 
 
 | Versi | Perubahan utama |
 |-------|-----------------|
+| 5.14 | Bubble aktif maju ke depan dan bertahan selama ada trafik; bubble idle diam dengan nama dan status; warna denyut neon sesuai arah trafik; proses mencurigakan dan sesi WinBox selalu tampil (maksimal 20 bubble); file build bernama `BorneoMonitorProses.exe` |
 | 5.x | Visual interaktif dengan arah trafik, deteksi risiko, tab Rute jaringan, tab Autorun, total data, nama situs DNS, deteksi beacon, zoom, dan pencarian hash VirusTotal |
 
 ---
