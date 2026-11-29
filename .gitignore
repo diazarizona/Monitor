@@ -1,0 +1,18 @@
+# Hasil build dan file sertifikat (jangan diupload)
+*.exe
+*.pfx
+*.cer
+*.p12
+*.key
+
+# Log dan ekspor data dari aplikasi
+monitor-error.log
+proses-*.csv
+koneksi-*.csv
+
+# File sementara
+*.tmp
+*.bak
+Thumbs.db
+desktop.ini
+.vs/
