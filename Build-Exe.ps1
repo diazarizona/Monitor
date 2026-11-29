@@ -1,5 +1,5 @@
 # Build-Exe.ps1
-# Mengompilasi Monitor-Proses.ps1 menjadi MonitorProses.exe lalu menandatanganinya.
+# Mengompilasi Monitor-Proses.ps1 menjadi BorneoMonitorProses.exe lalu menandatanganinya.
 # Jalankan lewat Build-Exe.bat (klik dua kali).
 
 $ErrorActionPreference = 'Stop'
@@ -20,8 +20,8 @@ if (-not (Get-Command Invoke-ps2exe -ErrorAction SilentlyContinue)) {
 
 Write-Host '== 2. Kompilasi ==' -ForegroundColor Cyan
 $opt = @{
-    inputFile   = $src
-    outputFile  = $exe
+    inputFile    = $src
+    outputFile   = $exe
     requireAdmin = $true
     noConsole    = $true
     STA          = $true
@@ -40,19 +40,27 @@ Write-Host ('Exe dibuat: ' + $exe)
 Write-Host '== 3. Tanda tangan ==' -ForegroundColor Cyan
 $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $subject } | Select-Object -First 1
 if (-not $cert) { throw ('Sertifikat ' + $subject + ' tidak ditemukan di Cert:\CurrentUser\My.') }
-try {
-    Set-AuthenticodeSignature $exe -Certificate $cert -TimestampServer $tsUrl | Out-Null
-} catch {
-    Write-Warning 'Timestamp server tidak bisa dihubungi, mencoba tanpa timestamp.'
-    Set-AuthenticodeSignature $exe -Certificate $cert | Out-Null
+if (-not $cert.HasPrivateKey) {
+    throw 'Sertifikat ditemukan tetapi tidak punya private key. Gunakan sertifikat yang dibuat di komputer ini, atau impor file .pfx yang lengkap.'
 }
+$codeSign = @($cert.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq '1.3.6.1.5.5.7.3.3' })
+if ($codeSign.Count -eq 0) { throw 'Sertifikat tidak memiliki EKU Code Signing, tanda tangan tidak bisa dibuat.' }
+
+$res = Set-AuthenticodeSignature $exe -Certificate $cert -TimestampServer $tsUrl
+$sig = Get-AuthenticodeSignature $exe
+if (-not $sig.SignerCertificate) {
+    Write-Warning ('Penandatanganan dengan timestamp gagal: ' + $res.StatusMessage + '. Mencoba tanpa timestamp.')
+    $res = Set-AuthenticodeSignature $exe -Certificate $cert
+    $sig = Get-AuthenticodeSignature $exe
+}
+if (-not $sig.SignerCertificate) { throw ('Penandatanganan gagal: ' + $res.StatusMessage) }
 
 Write-Host '== 4. Hasil ==' -ForegroundColor Cyan
-$sig = Get-AuthenticodeSignature $exe
 Write-Host ('Status    : ' + $sig.Status)
 Write-Host ('Penerbit  : ' + $sig.SignerCertificate.Subject)
 if ($sig.Status -eq 'Valid') {
     Write-Host 'Selesai. Exe siap dipakai.' -ForegroundColor Green
 } else {
-    Write-Warning ('Tanda tangan belum valid: ' + $sig.StatusMessage)
+    Write-Warning ('Exe sudah ditandatangani, tetapi statusnya belum Valid: ' + $sig.StatusMessage)
+    Write-Host 'Untuk sertifikat buatan sendiri, pasang file .cer ke "Trusted Root Certification Authorities" dan "Trusted Publishers" di komputer ini.'
 }
